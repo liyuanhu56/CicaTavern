@@ -159,6 +159,7 @@ const STATIC = {
   '/render.js': ['render.js', 'text/javascript; charset=utf-8'],
   '/compat.js': ['compat.js', 'text/javascript; charset=utf-8'],
   '/frame-idb.js': ['frame-idb.js', 'text/javascript; charset=utf-8'],
+  '/frame-trust.js': ['frame-trust.js', 'text/javascript; charset=utf-8'],
   '/stscript.js': ['stscript.js', 'text/javascript; charset=utf-8'],
   '/usage.js': ['usage.js', 'text/javascript; charset=utf-8'],
   '/presets.js': ['presets.js', 'text/javascript; charset=utf-8'],

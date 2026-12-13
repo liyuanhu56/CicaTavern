@@ -1,6 +1,7 @@
 // Message display: the card's display regex, variable macros, and HTML
 // (status bars, beautified update blocks) in sandboxed iframes. The frames get
-// `allow-scripts` but never `allow-same-origin`, so card code runs in an
+// `allow-scripts` and, except for a card the player trusts (frame-trust.js, asked
+// for in 卡片界面权限), never `allow-same-origin`, so card code runs in an
 // opaque origin: it cannot read this page, its storage, or call the local API.
 import { applyScripts, HTML_LIKE, PLACEMENT } from './shared/regex.js'
 import { replaceVariableMacros, UPDATE_BLOCK } from './shared/vars.js'
@@ -8,6 +9,7 @@ import { risuBlocks } from './shared/risu.js'
 import { CHOICES_BLOCK, REASONING, SELF_CHECK_BLOCK, TIME_BOX_BLOCK } from './shared/basic.js'
 import { frameKeys, frameShim, libraryTags, replaceViewportHeight } from './compat.js'
 import { mayUseIndexedDb } from './frame-idb.js'
+import { cardTrusted } from './frame-trust.js'
 
 const PLACEHOLDER = /<StatusPlaceHolderImpl\s*\/>/i
 // Written here, not imported from shared/plot.js: this file loads with the page, and a new file is only served once the
@@ -873,7 +875,13 @@ export function htmlFrame(body, context = null) {
   // features (a refresh, a prerender); it is read and measured from here instead (allow-same-origin: with no script in
   // it, that lets this page in, not it out). Links open in a window of their own as before.
   const off = Boolean(context?.scriptsOff && framePolicy(context, 'x'))
-  frame.setAttribute('sandbox', off ? 'allow-same-origin allow-popups allow-popups-to-escape-sandbox' : 'allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox')
+  // A card the player trusts (frame-trust.js) runs in this page's own origin, so a frame it draws in a frame of its own
+  // is not cross-origin to it (堕天特区 V1.7's terminal reads its nested frame's `DTCard`; two opaque origins never
+  // match). Every other card keeps an opaque origin and reaches nothing here (第四次复核 P1, P2).
+  const trusted = !off && cardTrusted(context?.owner || context?.cardId)
+  frame.setAttribute('sandbox', off
+    ? 'allow-same-origin allow-popups allow-popups-to-escape-sandbox'
+    : `allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox${trusted ? ' allow-same-origin' : ''}`)
   frame.setAttribute('referrerpolicy', 'no-referrer')
   frame.setAttribute('loading', 'lazy')
   frame.style.height = `${heights.get(frame.dataset.key) ?? 80}px`

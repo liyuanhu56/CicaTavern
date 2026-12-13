@@ -3,6 +3,7 @@
 // changed here. Each change is kept at once. A preset's 脚本权限 (预设) is the same panel
 // for the Tavern Helper scripts the preset carries (web/card-scripts.js).
 import { t } from '/i18n.js'
+import { cardTrusted, setCardTrusted } from '/frame-trust.js'
 
 /**
  * @param deps - { el, permissions (createFramePermissions), onRelayChange(cardId) (frames already open learn the
@@ -32,6 +33,7 @@ export function initCardPermissions({ el, permissions, onRelayChange }) {
     dialog = dialog ?? (document.body.appendChild(el('dialog', { class: 'dialog card-permissions', 'aria-label': t`卡片界面权限` })))
     const render = () => {
       const kept = permissions.of(card.id)
+      const trusted = cardTrusted(card.id)
       const row = (title, hint, control) => el('div', { class: 'cp-row' }, [el('div', { class: 'cp-text' }, [el('span', { class: 'cp-title', text: title }), el('span', { class: 'hint', text: hint })]), control])
       // The select already shows it: nothing to draw again (the focus stays where it is).
       const pick = kind => value => permissions.decide(card.id, kind, value)
@@ -59,6 +61,15 @@ export function initCardPermissions({ el, permissions, onRelayChange }) {
             : card.preset
             ? t`这个预设带的酒馆助手脚本第一次要做这些事时会问你一次，之后用这个预设的对话都照你的选择来，不再询问；角色卡自己的权限管不到它，它的权限也管不到角色卡。选「用到时再问」，下次用到时重新问。`
             : t`卡片界面（回复里卡片自带的网页界面）第一次要做这些事时会问你一次，之后照你的选择来，不再询问。选「用到时再问」，下次用到时重新问。` }),
+          // 同源: a card's own interface drawing a frame of its own (a terminal) is cross-origin unless the card's
+          // frame is given this page's origin (render.js, frame-trust.js). Off unless the player says so here.
+          card.preset || card.global || card.plugin ? null : row(
+            t`信任这张卡（同源）`,
+            trusted
+              ? t`开着：它的界面能读这个页面（全部对话、设置、卡片），也能改它。只有终端这类自己再开一层窗口的卡需要它。改完关掉再打开这个对话才生效。`
+              : t`卡里的界面自己再开一层窗口（比如终端）时需要它。开了以后卡里的脚本和这个页面同源，能读你的对话、改界面；API key 读不到。`,
+            el('input', { type: 'checkbox', checked: trusted, onchange: event => { setCardTrusted(card.id, event.target.checked); render() } }),
+          ),
           row(t`自己发送输入框里的内容`, card.preset ? t`你没有点它、它自己发出去的时候；每发一次按一轮对话计费。在脚本的窗口里点它的按钮发送算你自己发的，不用问。` : t`你没有点它、它自己发出去的时候；每发一次按一轮对话计费。在卡片界面里点它的按钮发送算你自己发的，不用问。`, choice(kept.send, t`自己发送输入框里的内容`, pick('send'))),
           row(t`自己调用模型`, card.preset ? t`每次按一次对话计费，内容不进对话。在服务器上运行的脚本也照这一项来，它们没法当场问你，没允许时会提示。` : t`比如生成角色信息；每次按一次对话计费，内容不进对话。`, choice(kept.generate, t`自己调用模型`, pick('generate'))),
           // 专门复核 W2: a card from the workshop changing the preset its chat uses (it can change no other).
