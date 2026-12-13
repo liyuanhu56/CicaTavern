@@ -810,13 +810,14 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets) {
     // The code in the page, named for the stack: where no address of its own can be made here, or one made does not load
     // (an old WebView that loads no module from blob: in a frame like this one; the release check on 7dbcef5 found the
     // script then never ran, nothing said).
-    const inline = (text, i, write) => {
+    const inline = (text, i, write, classic = false) => {
       const name = `agent-tavern-script-${i}.js`
       scriptAddresses.push([name, scriptList[i]])
       const source = `${text}\n//# sourceURL=${name}`
-      if (write) return document.write(`<script type="module">${source.replace(/<\/script/gi, '<\\/script')}<\/script>`)
+      const type = classic ? '' : ' type="module"'
+      if (write) return document.write(`<script${type}>${source.replace(/<\/script/gi, '<\\/script')}<\/script>`)
       const tag = document.createElement('script')
-      tag.type = 'module'
+      if (!classic) tag.type = 'module'
       tag.textContent = source
       document.head.append(tag)
     }
@@ -851,10 +852,16 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets) {
             return ''
           }
         }
+        // A card the player trusts (frame-trust.js) has its scripts run as SillyTavern runs them: classic scripts in the
+        // page's one global scope, so a name one leaves at its top (`z`, say) is there for the next. As a module of its
+        // own each cut that, and a card written for SillyTavern finds `undefined` instead (墮天特区 V2.0's MVU script
+        // reads `z`, which its terminal script leaves at the top). The copies below are not needed then: the shim's own
+        // names are on the window already, and copying them into each script would collide in a shared scope.
+        const shared = ctx.trusted === true
         scriptList.forEach((script, i) => {
           const own = String(codes[i] ?? '')
           let code = own
-          if (scriptList.length > 1) {
+          if (scriptList.length > 1 && !shared) {
             // On its first line, so that its lines keep their numbers.
             const names = ownNames(own)
             const enter = blobOf(`__agentTavernEnter(${i})`)
@@ -873,15 +880,18 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets) {
               tag.onerror = () => inline(own, i)
               document.head.append(tag)
             })
-          } else inPage.set(script, () => inline(own, i))
-          const address = blobOf(code)
+          } else inPage.set(script, () => inline(own, i, false, shared))
+          // In a shared scope the code goes in the page itself, as SillyTavern puts it: written out where its turn comes,
+          // so the three run in order, one after the next, before anything after them (a blob loads when it likes).
+          const address = shared ? '' : blobOf(code)
           if (address) {
             scriptAddresses.push([address, script])
-            document.write(`<script type="module" src="${address}" onerror="__agentTavernFailed(${i})"><\/script>`)
+            const type = shared ? '' : ' type="module"'
+            document.write(`<script${type} src="${address}" onerror="__agentTavernFailed(${i})"><\/script>`)
           } else {
             // No addresses of its own here: the code in the page.
             inPage.delete(script)
-            inline(scriptList.length > 1 ? code.replace(/^import "[^"]*";/, '') : code, i, true)
+            inline(scriptList.length > 1 ? code.replace(/^import "[^"]*";/, '') : code, i, true, shared)
           }
         })
       },

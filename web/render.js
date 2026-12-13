@@ -800,7 +800,9 @@ function frameDocument(body, id, context, key = '') {
   const code = context?.scriptCode ?? body
   if (context) context = { ...context, frameUi: ui ? { src: ui.src } : null, scriptCode: undefined }
   const uiTag = ui ? `<script crossorigin="anonymous" src="${ui.src.replace(/"/g, '&quot;')}"><\/script>` : ''
-  const compat = context ? frameShim({ ...context, frame: id, key, frameName: `TH-message--${context.messageId}--${id.replace(/\D/g, '')}` }, { indexedDb: mayUseIndexedDb(code) || ui?.idb === true }) + libraryTags(code, Boolean(context.scriptFrame), ui?.libs ?? []) + uiTag : ''
+  // A card the player trusts runs its scripts as SillyTavern runs them (compat.js `shared`): one global scope between
+  // them, and this page's origin (htmlFrame).
+  const compat = context ? frameShim({ ...context, trusted: cardTrusted(context.owner || context.cardId), frame: id, key, frameName: `TH-message--${context.messageId}--${id.replace(/\D/g, '')}` }, { indexedDb: mayUseIndexedDb(code) || ui?.idb === true }) + libraryTags(code, Boolean(context.scriptFrame), ui?.libs ?? []) + uiTag : ''
   if (context) body = replaceViewportHeight(body)
   // Measure the content, not the document: the document is never shorter than the frame, so a
   // block that collapses (a folded thinking panel, a re-render at a cached height) left a gap.
