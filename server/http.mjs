@@ -3783,6 +3783,21 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' })
       return res.end(await readFile(subscription.pageFile))
     }
+    // web/vendor: the libraries a card's frames use (compat.js LIBRARIES), kept beside the app so a phone with no
+    // network still runs the card's own interface. A card's sandboxed frame is an opaque origin and imports some of
+    // them as modules, so they carry access-control-allow-origin.
+    if (req.method === 'GET' && url.pathname.startsWith('/vendor/')) {
+      const name = url.pathname.slice('/vendor/'.length)
+      // Flat names only: no path in a name, so nothing outside web/vendor can be asked for.
+      if (/^[\w.-]+\.(js|css)$/.test(name)) {
+        try {
+          const body = await readFile(path.join(WEB_ROOT, 'vendor', name))
+          const type = name.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8'
+          res.writeHead(200, { 'content-type': type, 'cache-control': 'max-age=2592000', 'access-control-allow-origin': '*' })
+          return res.end(body)
+        } catch { /* not there: the frame goes without it, as it did when the CDN was unreachable */ }
+      }
+    }
     if (req.method === 'GET' && STATIC[url.pathname]) {
       const [file, type] = STATIC[url.pathname]
       let body = await readFile(path.join(WEB_ROOT, file))

@@ -18,11 +18,12 @@ const STORAGE_KEY = 'agent-tavern:frame-storage'
 const VARS_KEY = 'agent-tavern:th-vars'
 const MAX_STORED = 1_000_000
 
-// CDN copies of what Tavern Helper preloads into every message frame, loaded
-// only when the frame's code looks like it uses them. `always`: also for a
-// frame that pulls its page in from elsewhere (REMOTE_PAGE), whose code cannot
-// be looked through beforehand.
-const ZOD = 'https://testingcf.jsdelivr.net/npm/zod/+esm'
+// What Tavern Helper preloads into every message frame, loaded from this app's own
+// web/vendor (server/http.mjs serves it at /vendor): a phone with no network still
+// runs the card's own interface. `always`: also for a frame that pulls its page in
+// from elsewhere (REMOTE_PAGE), whose code cannot be looked through beforehand.
+const VENDOR = '/vendor'
+const ZOD = `${VENDOR}/zod.esm.js`
 
 /* Runs inside the frame (serialised with toString). Zod, there before the next script runs: jsDelivr's build of it is
    one module whose only export is the statement at its end, so it runs as a function returning what that names. */
@@ -46,25 +47,25 @@ function zodNow(url) {
 }
 
 const LIBRARIES = [
-  { name: 'jquery', always: true, script: true, tags: ['<script src="https://testingcf.jsdelivr.net/npm/jquery/dist/jquery.min.js"></script>'] },
+  { name: 'jquery', always: true, script: true, tags: [`<script src="${VENDOR}/jquery.min.js"></script>`] },
   {
     name: 'jquery-ui',
     tags: [
-      '<script src="https://testingcf.jsdelivr.net/npm/jquery-ui/dist/jquery-ui.min.js"></script>',
-      '<link rel="stylesheet" href="https://testingcf.jsdelivr.net/npm/jquery-ui/themes/base/theme.min.css">',
+      `<script src="${VENDOR}/jquery-ui.min.js"></script>`,
+      `<link rel="stylesheet" href="${VENDOR}/jquery-ui.theme.min.css">`,
     ],
   },
-  { name: 'lodash', always: true, script: true, tags: ['<script src="https://testingcf.jsdelivr.net/npm/lodash/lodash.min.js"></script>'] },
+  { name: 'lodash', always: true, script: true, tags: [`<script src="${VENDOR}/lodash.min.js"></script>`] },
   // Tavern Helper's script windows always have Vue and VueRouter (its third_party_script.html): a script that only
   // imports its program from a CDN (`import 'https://…/index.js'`, 性斗学园) takes them as globals without naming them.
-  { name: 'vue', always: true, script: true, tags: ['<script src="https://testingcf.jsdelivr.net/npm/vue/dist/vue.global.prod.min.js"></script>'] },
-  { name: 'vue-router', script: true, tags: ['<script src="https://testingcf.jsdelivr.net/npm/vue-router/dist/vue-router.global.prod.min.js"></script>'] },
+  { name: 'vue', always: true, script: true, tags: [`<script src="${VENDOR}/vue.global.prod.min.js"></script>`] },
+  { name: 'vue-router', script: true, tags: [`<script src="${VENDOR}/vue-router.global.prod.min.js"></script>`] },
   // Zod as Tavern Helper's frames have it, the global `z`: the whole module (a bundled script reads `z.z.object`, a
   // hand-written one `z.object`). There it is there before any of the frame's scripts, and a page's plain script
   // makes its schemas as it loads, before any module has run: so loaded at once (ZOD_NOW), the module only where that failed.
   { name: 'zod', tags: [`<script>(${zodNow})(${JSON.stringify(ZOD)})</script>`, `<script type="module">import * as m from "${ZOD}"; window.z = window.z || m</script>`] },
   // The yaml package's browser build is a module: the global `YAML` set the same way as `z`.
-  { name: 'yaml', tags: ['<script type="module">import * as m from "https://testingcf.jsdelivr.net/npm/yaml/+esm"; window.YAML = m.default ?? m</script>'] },
+  { name: 'yaml', tags: [`<script type="module">import * as m from "${VENDOR}/yaml.esm.js"; window.YAML = m.default ?? m</script>`] },
   { name: 'fontawesome', tags: ['<link rel="stylesheet" href="https://testingcf.jsdelivr.net/npm/@fortawesome/fontawesome-free/css/all.min.css">'] },
   { name: 'tailwind', tags: ['<script src="https://cdn.tailwindcss.com"></script>'] },
 ].map(lib => ({ ...lib, test: LIBRARY_TESTS[lib.name] }))

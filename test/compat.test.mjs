@@ -33,9 +33,9 @@ test("a script's own frame has jQuery and lodash, and the globals a bundled scri
   assert.match(tags, /jquery\.min\.js/)
   assert.match(tags, /lodash/)
   assert.match(tags, /vue\.global/)
-  assert.match(tags, /<script>\(function zodNow\(url\)[\s\S]*\)\("[^"]+zod\/\+esm"\)<\/script>/, 'the whole module, there before the plain scripts of the frame run')
-  assert.match(tags, /type="module">import \* as m from "[^"]+zod\/\+esm"; window\.z = window\.z \|\| m</, 'the module where that failed')
-  assert.match(libraryTags('<script>YAML.parse(t)</script>'), /yaml\/\+esm"; window\.YAML/)
+  assert.match(tags, /<script>\(function zodNow\(url\)[\s\S]*\)\("\/vendor\/zod\.esm\.js"\)<\/script>/, 'the whole module, there before the plain scripts of the frame run')
+  assert.match(tags, /type="module">import \* as m from "\/vendor\/zod\.esm\.js"; window\.z = window\.z \|\| m</, 'the module where that failed')
+  assert.match(libraryTags('<script>YAML.parse(t)</script>'), /yaml\.esm\.js"; window\.YAML/)
 })
 
 test("a card's program that imports MVU's schema registrar gets one that does nothing here, the network library off too", async () => {

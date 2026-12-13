@@ -1,13 +1,24 @@
-// 终端资料阅读器 (终端阅读器): the card's own worldbook and the chat's variables, read and searchable, in one page.
+// 终端 (web/reader.js): our own terminal for a card — 总览 / 角色 / 委托 / 通讯 / 朋友圈, drawn here.
 //
-// The card's terminal (堕天特区) draws its windows of its own and reads a name another of the card's scripts leaves
-// at the top; a host that runs each script apart cannot give it that. This reader does not need the terminal: it reads
-// what the terminal would have shown — the card's worldbook by its sections, and the chat's variables (MVU state and
-// the chat-scope ones) as they are now.
+// The card's own terminal (墮天特区 and others) is the card's scripts drawing windows, and it needs a host that
+// runs them as SillyTavern does (one global scope, same origin, `z` and friends preloaded). Rather than keep
+// chasing that, this draws the same thing from the data the terminal would have shown: the card's worldbook,
+// grouped by the sections its comments name (「委托与事件/委托正文/…」), and the chat's variables (MVU state and
+// the chat-scope ones). Nothing of the card's code runs here, so it works whatever the card's scripts do.
 //
 // Everything it shows comes from the server: GET /api/cards/:id/book for the book, GET /api/chats/:id for the
-// variables. Nothing of the card's own code runs here, so it works whatever the card's scripts do.
+// variables.
 import { t } from '/i18n.js'
+
+// The pages, in the order the cards' own terminals put them. A page with nothing in it is not shown; a section
+// no page claims goes to 其他, so nothing the card ships is lost.
+const PAGES = [
+  { key: 'overview', label: t`总览`, test: /总览|概览|主页|首页|近况|状态|自己|overview|status|home/i },
+  { key: 'cast', label: t`角色`, test: /角色|人物|关系|名册|好友|同伴|队伍|contacts?|cast|relations?|friends/i },
+  { key: 'quests', label: t`委托`, test: /委托|任务|事件|待办|目标|quests?|tasks?/i },
+  { key: 'messages', label: t`通讯`, test: /通讯|消息|短信|邮件|电话|留言|messages?|mail|sms/i },
+  { key: 'moments', label: t`朋友圈`, test: /朋友圈|动态|广场|社交|moments|feed/i },
+]
 
 /**
  * @param deps - { el, api }
@@ -22,7 +33,6 @@ export function initReader({ el, api }) {
       if (v === undefined || v === null || v === false) continue
       if (k === 'class') n.className = v
       else if (k === 'text') n.textContent = v
-      else if (k === 'html') n.innerHTML = v
       else if (k.startsWith('on')) n.addEventListener(k.slice(2), v)
       else n.setAttribute(k, v === true ? '' : v)
     }
@@ -30,12 +40,13 @@ export function initReader({ el, api }) {
     return n
   }
 
-  // The sections the worldbook's own comments name: 「委托与事件/委托正文/…」 — the first part is the section.
+  // 「委托与事件/委托正文/…」: the part before the first slash is the section, the rest names the entry in it.
   const sectionOf = comment => {
     const text = String(comment ?? '').trim()
     const cut = text.indexOf('/')
     return cut < 0 ? (text || t`其他`) : text.slice(0, cut)
   }
+  const subOf = comment => String(comment ?? '').split('/').slice(1).join(' / ').trim()
 
   const flatten = (value, path = '', depth = 0, out = []) => {
     if (depth > 12) return out
@@ -55,20 +66,25 @@ export function initReader({ el, api }) {
     return out
   }
 
-  /** One book entry, its section, and its text. */
-  const bookRows = entries => entries.map(e => ({
-    uid: e.uid,
-    title: String(e.comment ?? '').trim() || `#${e.uid}`,
-    section: sectionOf(e.comment),
-    sub: String(e.comment ?? '').split('/').slice(1).join(' / '),
-    text: String(e.content ?? ''),
-    constant: e.constant === true,
-    enabled: e.enabled !== false,
-  }))
+  const bookRows = entries => entries.map(e => {
+    const comment = String(e.comment ?? '').trim()
+    return {
+      uid: e.uid,
+      title: comment || `#${e.uid}`,
+      section: sectionOf(comment),
+      sub: subOf(comment),
+      text: String(e.content ?? ''),
+      constant: e.constant === true,
+      enabled: e.enabled !== false,
+    }
+  })
+
+  // Which page a section belongs to: the first whose words it uses, else 其他.
+  const pageOf = section => (PAGES.find(p => p.test.test(section)) ?? { key: 'other' }).key
 
   async function open(card) {
-    dialog = dialog ?? document.body.appendChild(node('dialog', { class: 'dialog wide reader', 'aria-label': t`终端资料阅读器` }))
-    const body = node('div', { class: 'reader-body' }, node('p', { class: 'hint', text: t`正在读取…` }))
+    dialog = dialog ?? document.body.appendChild(node('dialog', { class: 'dialog wide term', 'aria-label': t`终端` }))
+    const body = node('div', { class: 'term-body' }, node('p', { class: 'hint', text: t`正在读取…` }))
     dialog.replaceChildren(body)
     if (!dialog.open) dialog.showModal()
 
@@ -81,96 +97,129 @@ export function initReader({ el, api }) {
     }
     try {
       const chats = await api(`/api/chats?cardId=${encodeURIComponent(card.id)}`)
-      const open = (chats ?? [])[0]
-      if (open) chat = await api(`/api/chats/${open.id}`)
+      const first = (chats ?? [])[0]
+      if (first) chat = await api(`/api/chats/${first.id}`)
     } catch {
       chat = null
     }
 
     const rows = bookRows(book.entries ?? [])
-    const sections = new Map()
+    // Book entries by page, sections kept in the order the card wrote them.
+    const byPage = new Map()
     for (const r of rows) {
+      const key = pageOf(r.section)
+      if (!byPage.has(key)) byPage.set(key, new Map())
+      const sections = byPage.get(key)
       if (!sections.has(r.section)) sections.set(r.section, [])
       sections.get(r.section).push(r)
     }
 
+    // The state's own fields (not nested) are what 总览 shows at the top: 时间, 地点, 进度, 好感…
     const stateRows = chat?.state ? flatten(chat.state) : []
     const chatVarRows = chat?.frameVars ? flatten(chat.frameVars) : []
+    const quick = stateRows.filter(r => !r.path.includes('.') && !r.path.includes('[') && r.value.length <= 120)
 
-    const list = node('div', { class: 'reader-list' })
-    const detail = node('div', { class: 'reader-detail' })
-    const search = node('input', { class: 'reader-search', type: 'search', placeholder: t`搜索条目名或正文…`, 'aria-label': t`搜索` })
+    const pages = []
+    if (quick.length || byPage.has('overview')) pages.push({ key: 'overview', label: t`总览` })
+    for (const p of PAGES) {
+      if (p.key === 'overview') continue
+      if (byPage.has(p.key)) pages.push({ key: p.key, label: p.label })
+    }
+    if (byPage.has('other')) pages.push({ key: 'other', label: t`其他` })
+    if (stateRows.length || chatVarRows.length) pages.push({ key: 'vars', label: t`变量` })
 
-    let mode = 'book'
+    const list = node('div', { class: 'term-list' })
+    const detail = node('div', { class: 'term-detail' }, node('p', { class: 'hint', text: t`点左边的一项看内容。` }))
+    const search = node('input', { class: 'term-search', type: 'search', placeholder: t`搜索…`, 'aria-label': t`搜索` })
+    const nav = node('nav', { class: 'term-nav' })
+
+    let mode = pages[0]?.key ?? 'vars'
     let query = ''
+
+    const showEntry = r => detail.replaceChildren(
+      node('h3', { text: r.sub || r.title }),
+      node('p', { class: 'hint', text: `${r.section}${r.constant ? t` · 常驻` : ''}${r.enabled ? '' : t` · 已停用`}` }),
+      node('pre', { class: 'term-text', text: r.text }),
+    )
+
+    const sectionBlock = (section, hits) => node('details', { class: 'term-section', open: hits.length <= 8 }, [
+      node('summary', { text: `${section}（${hits.length}）` }),
+      ...hits.map(r => node('button', {
+        class: 'term-item', type: 'button',
+        onclick: () => showEntry(r),
+        text: r.sub || r.title,
+      })),
+    ])
+
+    const paintOverview = q => {
+      const fields = q ? quick.filter(r => r.path.toLowerCase().includes(q) || r.value.toLowerCase().includes(q)) : quick
+      if (fields.length) {
+        list.append(node('div', { class: 'term-stats' }, fields.map(r =>
+          node('div', { class: 'term-stat' }, [
+            node('span', { class: 'term-stat-label', text: r.path }),
+            node('span', { class: 'term-stat-value', text: r.value }),
+          ]),
+        )))
+      }
+      for (const [section, items] of byPage.get('overview') ?? []) {
+        const hits = q ? items.filter(r => r.title.toLowerCase().includes(q) || r.text.toLowerCase().includes(q)) : items
+        if (hits.length) list.append(sectionBlock(section, hits))
+      }
+      if (!list.childElementCount) list.append(node('p', { class: 'hint', text: q ? t`没有匹配的条目。` : t`这个对话还没有数据：先聊几轮，总览就有东西了。` }))
+    }
+
+    const paintVars = q => {
+      for (const [title, rows2] of [[t`MVU 状态`, stateRows], [t`对话变量`, chatVarRows]]) {
+        const hits = q ? rows2.filter(r => r.path.toLowerCase().includes(q) || r.value.toLowerCase().includes(q)) : rows2
+        if (!hits.length) continue
+        list.append(node('details', { class: 'term-section', open: title === t`MVU 状态` }, [
+          node('summary', { text: `${title}（${hits.length}）` }),
+          ...hits.map(r => node('button', {
+            class: 'term-item', type: 'button',
+            onclick: () => detail.replaceChildren(
+              node('h3', { text: r.path }),
+              node('pre', { class: 'term-text', text: String(r.value) }),
+            ),
+            text: r.path,
+          })),
+        ]))
+      }
+      if (!list.childElementCount) list.append(node('p', { class: 'hint', text: q ? t`没有匹配的变量。` : t`这个对话还没有变量。` }))
+    }
 
     const paint = () => {
       const q = query.trim().toLowerCase()
       list.replaceChildren()
-      detail.replaceChildren()
-
-      if (mode === 'book') {
-        for (const [section, items] of [...sections.entries()].sort((a, b) => b[1].length - a[1].length)) {
+      if (mode === 'overview') paintOverview(q)
+      else if (mode === 'vars') paintVars(q)
+      else {
+        for (const [section, items] of byPage.get(mode) ?? []) {
           const hits = q ? items.filter(r => r.title.toLowerCase().includes(q) || r.text.toLowerCase().includes(q)) : items
-          if (!hits.length) continue
-          const open = node('details', { class: 'reader-section' }, [
-            node('summary', { text: `${section}（${hits.length}）` }),
-            ...hits.map(r => node('button', {
-              class: 'reader-item', type: 'button',
-              onclick: () => showEntry(r),
-              text: r.sub || r.title,
-            })),
-          ])
-          list.append(open)
+          if (hits.length) list.append(sectionBlock(section, hits))
         }
-        if (!list.childElementCount) list.append(node('p', { class: 'hint', text: q ? t`没有匹配的条目。` : t`这张卡没有自带世界书。` }))
-      } else {
-        const rows2 = mode === 'state' ? stateRows : chatVarRows
-        const hits = q ? rows2.filter(r => r.path.toLowerCase().includes(q) || String(r.value).toLowerCase().includes(q)) : rows2
-        for (const r of hits) {
-          list.append(node('button', {
-            class: 'reader-item', type: 'button',
-            onclick: () => detail.replaceChildren(
-              node('h3', { text: r.path }),
-              node('pre', { class: 'reader-text', text: String(r.value) }),
-            ),
-            text: r.path,
-          }))
-        }
-        if (!hits.length) list.append(node('p', { class: 'hint', text: q ? t`没有匹配的变量。` : t`这个对话还没有变量。` }))
+        if (!list.childElementCount) list.append(node('p', { class: 'hint', text: q ? t`没有匹配的条目。` : t`这一页没有东西。` }))
       }
+      for (const b of nav.children) b.classList.toggle('on', b.dataset.page === mode)
     }
 
-    const showEntry = r => detail.replaceChildren(
-      node('h3', { text: r.title }),
-      node('p', { class: 'hint', text: `${r.section}${r.constant ? t` · 常驻` : ''}${r.enabled ? '' : t` · 已停用`}` }),
-      node('pre', { class: 'reader-text', text: r.text }),
-    )
+    for (const p of pages) {
+      nav.append(node('button', {
+        class: 'term-nav-btn', type: 'button', 'data-page': p.key,
+        onclick: () => { mode = p.key; detail.replaceChildren(node('p', { class: 'hint', text: t`点上面的一项看内容。` })); paint() },
+        text: p.label,
+      }))
+    }
 
     search.addEventListener('input', () => { query = search.value; paint() })
 
-    const tab = (key, label, count) => node('button', {
-      class: `reader-tab${mode === key ? ' on' : ''}`, type: 'button',
-      onclick: event => {
-        mode = key
-        for (const b of event.currentTarget.parentElement.children) b.classList.toggle('on', b === event.currentTarget)
-        paint()
-      },
-      text: `${label}${count === undefined ? '' : `（${count}）`}`,
-    })
-
-    dialog.replaceChildren(node('form', { method: 'dialog', class: 'reader-form' }, [
-      node('header', { class: 'reader-head' }, [
-        node('h2', { text: t`终端资料阅读器 · ${card.name}` }),
-        node('div', { class: 'reader-tabs' }, [
-          tab('book', t`世界书`, rows.length),
-          tab('state', t`MVU 变量`, stateRows.length),
-          tab('vars', t`对话变量`, chatVarRows.length),
-        ]),
+    dialog.replaceChildren(node('form', { method: 'dialog', class: 'term-form' }, [
+      node('header', { class: 'term-head' }, [
+        node('button', { class: 'term-back', type: 'button', value: 'close', text: '‹', 'aria-label': t`返回` }),
+        node('h2', { text: card.name }),
         search,
-        node('button', { class: 'btn', value: 'close', text: t`关闭` }),
       ]),
-      node('div', { class: 'reader-main' }, [list, detail]),
+      node('div', { class: 'term-main' }, [list, detail]),
+      nav,
     ]))
     paint()
   }
