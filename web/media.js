@@ -174,7 +174,43 @@ const BRIDGE_NAME = t`本地语音桥接`
 // service set up, a card without a voice reads with the browser too.
 const BROWSER = 'browser:'
 const DELIVERY_TAG = /\[[^\]\n]{1,40}\]\s*/g
-const speech = typeof speechSynthesis !== 'undefined' && typeof SpeechSynthesisUtterance !== 'undefined' ? speechSynthesis : null
+// The phone app's WebView has no speechSynthesis: the app reads with the phone's own TextToSpeech (MainActivity.Bridge
+// speak / stopSpeak, answering with a cicatavern-tts event). This stands in for speechSynthesis there, so a reading
+// runs as it does in a browser: speak, cancel, onend / onerror.
+const deviceSpeech = (() => {
+  const native = window.AgentTavernAndroid
+  const key = /(?:^|;\s*)cicatavern_bridge=(\w+)/.exec(document.cookie)?.[1]
+  if (!native?.speak || !key || typeof speechSynthesis !== 'undefined') return null
+  let seq = 0
+  let current = null
+  globalThis.addEventListener('cicatavern-tts', event => {
+    const detail = event.detail ?? {}
+    const speaking = current
+    if (!speaking || detail.id !== speaking.id) return
+    current = null
+    if (detail.event === 'end') speaking.onend?.({ type: 'end' })
+    else speaking.onerror?.({ error: 'device' })
+  })
+  return {
+    // One voice: the phone's own. Its name is what a `browser:` reference matches, nothing more to choose from.
+    getVoices: () => [{ name: '设备语音', lang: 'zh-CN', default: true }],
+    addEventListener: () => {},
+    speak(utterance) {
+      const id = ++seq
+      current = { id, onend: utterance.onend, onerror: utterance.onerror }
+      native.speak(key, id, utterance.text, utterance.lang || 'zh-CN', Number(utterance.rate) || 1)
+    },
+    cancel() {
+      current = null
+      native.stopSpeak?.(key)
+    },
+  }
+})()
+const speech = typeof speechSynthesis !== 'undefined' && typeof SpeechSynthesisUtterance !== 'undefined' ? speechSynthesis : deviceSpeech
+// Neither is there in the WebView: the utterance is the fields a reading sets, and nothing more.
+const Utterance = globalThis.SpeechSynthesisUtterance ?? class {
+  constructor(text) { this.text = text; this.lang = 'zh-CN'; this.rate = 1; this.volume = 1; this.voice = null }
+}
 speech?.getVoices()
 
 // Voice sources on the server (server/voice/): a card names a voice as `<source>:<id>`.
@@ -1325,7 +1361,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
       }
       const chunk = this.queue[i]
       // Bracketed delivery tags are for voices that act on them; a browser would read them out.
-      const utterance = new SpeechSynthesisUtterance(chunk.text.replace(DELIVERY_TAG, ''))
+      const utterance = new Utterance(chunk.text.replace(DELIVERY_TAG, ''))
       utterance.volume = voiceVolume()
       const voice = browserVoice(chunk.voice)
       utterance.lang = voice?.lang ?? 'zh-CN'
@@ -3992,7 +4028,7 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
     if (hereVoice) {
       if (!speech) throw new Error(t`这个浏览器不能朗读`)
       await loadBrowserVoices()
-      const utterance = new SpeechSynthesisUtterance(PREVIEW_LINE)
+      const utterance = new Utterance(PREVIEW_LINE)
       const picked = browserVoice(voice)
       utterance.lang = picked?.lang ?? 'zh-CN'
       if (picked) utterance.voice = picked

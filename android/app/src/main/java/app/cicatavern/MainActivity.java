@@ -16,6 +16,8 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.text.TextUtils;
 import android.view.View;
 import android.view.Window;
@@ -43,6 +45,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Locale;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -68,6 +71,9 @@ public class MainActivity extends Activity {
     // The page's microphone request (语音输入) while Android asks the user for RECORD_AUDIO.
     private PermissionRequest pendingMicrophone;
     private ApkUpdate update;
+    // 朗读: the WebView has no speechSynthesis, so a reading speaks with the phone's own voice (Bridge speak).
+    private TextToSpeech tts;
+    private boolean ttsOk;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -80,6 +86,7 @@ public class MainActivity extends Activity {
             web.evaluateJavascript("window.dispatchEvent(new CustomEvent('cicatavern-apk', { detail: " + state + " }))", null)));
         newWebView();
         recordCrashes();
+        tts = new TextToSpeech(this, status -> ttsOk = status == TextToSpeech.SUCCESS);
 
         // Show what went wrong last time instead of crashing again.
         String javaCrash = takeCrashFile();
@@ -329,6 +336,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (update != null) update.detach(this);
+        if (tts != null) tts.shutdown();
         if (isFinishing()) stopService(new Intent(this, NodeService.class));
         web.destroy();
         super.onDestroy();
@@ -546,6 +554,53 @@ public class MainActivity extends Activity {
                 if (on) awake.acquire(AWAKE_MS);
                 else if (awake.isHeld()) awake.release();
             });
+        }
+
+        /**
+         * 本地 TTS: the phone's own voice. The WebView has no speechSynthesis, so web/media.js reads through here
+         * (speak / stopSpeak) and takes the end of a block from the cicatavern-tts event. `id` is the page's own, so
+         * a block that has been replaced or stopped is not carried on by the one before it.
+         */
+        @JavascriptInterface
+        public boolean ttsReady(String key) {
+            return allowed(key) && ttsOk;
+        }
+
+        @JavascriptInterface
+        public void speak(String key, int id, String text, String lang, float rate) {
+            if (!allowed(key) || tts == null || text == null) return;
+            main.post(() -> {
+                tts.setLanguage(lang == null || lang.isEmpty() ? Locale.CHINA : Locale.forLanguageTag(lang));
+                tts.setSpeechRate(rate <= 0f ? 1f : rate);
+                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    @Override
+                    public void onStart(String utteranceId) {}
+
+                    @Override
+                    public void onDone(String utteranceId) {
+                        said(id, "end");
+                    }
+
+                    @Override
+                    public void onError(String utteranceId) {
+                        said(id, "error");
+                    }
+                });
+                tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, String.valueOf(id));
+            });
+        }
+
+        @JavascriptInterface
+        public void stopSpeak(String key) {
+            if (!allowed(key) || tts == null) return;
+            main.post(tts::stop);
+        }
+
+        /** The end of one block, to the page (web/media.js deviceSpeech). */
+        private void said(int id, String event) {
+            main.post(() -> web.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('cicatavern-tts', { detail: { id: " + id + ", event: '" + event + "' } }))",
+                null));
         }
 
         @JavascriptInterface

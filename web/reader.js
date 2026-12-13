@@ -82,7 +82,7 @@ export function initReader({ el, api }) {
   // Which page a section belongs to: the first whose words it uses, else 其他.
   const pageOf = section => (PAGES.find(p => p.test.test(section)) ?? { key: 'other' }).key
 
-  async function open(card) {
+  async function open(card, current) {
     dialog = dialog ?? document.body.appendChild(node('dialog', { class: 'dialog wide term', 'aria-label': t`终端` }))
     const body = node('div', { class: 'term-body' }, node('p', { class: 'hint', text: t`正在读取…` }))
     dialog.replaceChildren(body)
@@ -95,10 +95,16 @@ export function initReader({ el, api }) {
     } catch {
       book = { entries: [] }
     }
+    // The chat the page has open, not the first one the card has: the variables read here are the ones the
+    // conversation is at, so the terminal and the story are the same. A chat of another card is not this one's.
     try {
-      const chats = await api(`/api/chats?cardId=${encodeURIComponent(card.id)}`)
-      const first = (chats ?? [])[0]
-      if (first) chat = await api(`/api/chats/${first.id}`)
+      const open = current && (!current.cardId || current.cardId === card.id) ? current.id : null
+      if (open) chat = await api(`/api/chats/${open}`)
+      else {
+        const chats = await api(`/api/chats?cardId=${encodeURIComponent(card.id)}`)
+        const first = (chats ?? [])[0]
+        if (first) chat = await api(`/api/chats/${first.id}`)
+      }
     } catch {
       chat = null
     }

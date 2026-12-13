@@ -8,7 +8,7 @@ test('frames load only the libraries their code uses', () => {
   assert.match(libraryTags('<script>$(".a").hide()</script>'), /jquery\.min\.js/)
   assert.doesNotMatch(libraryTags('<script>$(".a").hide()</script>'), /lodash|vue/)
   assert.match(libraryTags('<script>_.get(a, "b")</script>'), /lodash/)
-  assert.match(libraryTags('<i class="fa-solid fa-heart"></i>'), /fontawesome/)
+  assert.match(libraryTags('<i class="fa-solid fa-heart"></i>'), /\/vendor\/fa\.css/, 'kept beside the app, not from a CDN')
   assert.match(libraryTags('<div class="flex items-center gap-2"></div>'), /tailwind/)
 })
 

@@ -66,7 +66,7 @@ const LIBRARIES = [
   { name: 'zod', tags: [`<script>(${zodNow})(${JSON.stringify(ZOD)})</script>`, `<script type="module">import * as m from "${ZOD}"; window.z = window.z || m</script>`] },
   // The yaml package's browser build is a module: the global `YAML` set the same way as `z`.
   { name: 'yaml', tags: [`<script type="module">import * as m from "${VENDOR}/yaml.esm.js"; window.YAML = m.default ?? m</script>`] },
-  { name: 'fontawesome', tags: ['<link rel="stylesheet" href="https://testingcf.jsdelivr.net/npm/@fortawesome/fontawesome-free/css/all.min.css">'] },
+  { name: 'fontawesome', tags: [`<link rel="stylesheet" href="${VENDOR}/fa.css">`] },
   { name: 'tailwind', tags: ['<script src="https://cdn.tailwindcss.com"></script>'] },
 ].map(lib => ({ ...lib, test: LIBRARY_TESTS[lib.name] }))
 
