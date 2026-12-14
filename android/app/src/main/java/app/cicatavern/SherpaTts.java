@@ -73,19 +73,19 @@ final class SherpaTts {
         });
     }
 
-    /** Samples → AudioTrack; keeps a reference so stop() can cut it. */
+    /** Samples → AudioTrack as 16-bit PCM (the float write overload is version-sensitive); keeps a reference so stop() can cut it. */
     private static void play(float[] samples, int sampleRate, float gain) {
-        float[] sized = samples;
-        if (gain != 1f) {
-            sized = new float[samples.length];
-            for (int i = 0; i < samples.length; i++) sized[i] = Math.max(-1f, Math.min(1f, samples[i] * gain));
+        short[] sized = new short[samples.length];
+        for (int i = 0; i < samples.length; i++) {
+            float v = samples[i] * gain;
+            sized[i] = (short) Math.max(-32768, Math.min(32767, Math.round(v * 32767f)));
         }
         AudioFormat format = new AudioFormat.Builder()
-            .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setSampleRate(sampleRate)
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
             .build();
-        int bytes = sized.length * 4;
+        int bytes = sized.length * 2;
         AudioTrack player = new AudioTrack.Builder()
             .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             .setAudioFormat(format)
