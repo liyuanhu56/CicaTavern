@@ -39,7 +39,7 @@ async function download(url, to) {
   await writeFile(to, Buffer.from(await res.arrayBuffer()))
 }
 
-async function untarbz2(archive, into, strip = 1) {
+async function untarbz2(archive, into, strip = 0) {
   await mkdir(into, { recursive: true })
   execFileSync('tar', ['-xjf', archive, '-C', into, `--strip-components=${strip}`])
 }
