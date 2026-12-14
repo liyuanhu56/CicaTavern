@@ -261,22 +261,28 @@ export function createRag(store, { tellPages = () => {} } = {}) {
       const known = new Map((saved.parts ?? []).map(part => [part.ref, part.hash]))
       if (known.size === wanted.length && wanted.every(w => known.get(w.ref) === w.hash)) return
     }
-    running.set(cardId, { at: 0, total: wanted.length })
-    tellPages({ kind: 'rag', id: cardId, building: true, at: 0, total: wanted.length })
+    const old = new Map((saved?.parts ?? []).map(part => [part.ref, part]))
+    const parts = []
+    const state = { at: 0, total: wanted.length, phase: 'loading' }
+    running.set(cardId, state)
+    tellPages({ kind: 'rag', id: cardId, building: true, ...state })
     try {
-      const old = new Map((saved?.parts ?? []).map(part => [part.ref, part]))
-      const parts = []
+      // 模型加载（读 ~330MB + 建会话，手机上要几秒到几十秒）单独报：进度窗显示「加载模型中…」而不是 0/707 停着。
+      await loadSession()
+      state.phase = 'embedding'
       for (const w of wanted) {
         const part = old.get(w.ref)
-        if (part && part.hash === w.hash && Array.isArray(part.chunks)) { parts.push(part); continue }
-        const vectors = []
-        for (const piece of chunks(w.text)) vectors.push({ h: hashOf(piece), v: vecB64(await embed(piece)) })
-        parts.push({ ref: w.ref, book: w.book, hash: w.hash, chunks: vectors })
-        const state = running.get(cardId)
-        if (state) {
-          state.at += 1
-          if (state.at % 20 === 0 || state.at === wanted.length) tellPages({ kind: 'rag', id: cardId, building: true, at: state.at, total: wanted.length })
+        if (part && part.hash === w.hash && Array.isArray(part.chunks)) { parts.push(part) }
+        else {
+          const vectors = []
+          // 逐段 embed（批量在 wasm 上实测更慢：padding 让短段陪跑，A/B 14.6s vs 31s）。手机上一段一两秒，
+          // 707 条的卡首建约一小时，此后 hash 相同的条目不再重算。
+          for (const piece of chunks(w.text)) vectors.push({ h: hashOf(piece), v: vecB64(await embed(piece)) })
+          parts.push({ ref: w.ref, book: w.book, hash: w.hash, chunks: vectors })
         }
+        // 每条都报：进度窗两秒一查，一直动才看得出活着。
+        state.at += 1
+        tellPages({ kind: 'rag', id: cardId, building: true, at: state.at, total: state.total, phase: state.phase })
       }
       await mkdir(dir, { recursive: true })
       const file = { v: INDEX_VERSION, model: MODEL_ID, dim: DIM, builtAt: Date.now(), parts }
@@ -326,7 +332,7 @@ export function createRag(store, { tellPages = () => {} } = {}) {
 
   function status(cardId) {
     const run = running.get(cardId)
-    return { building: Boolean(run), at: run?.at ?? 0, total: run?.total ?? 0, modelReady: !modelMissing() }
+    return { building: Boolean(run), at: run?.at ?? 0, total: run?.total ?? 0, phase: run?.phase ?? null, modelReady: !modelMissing() }
   }
 
   async function stats(cardId) {

@@ -9201,7 +9201,7 @@ export default {
   "正在建语义索引": "Building the semantic index",
   "语义索引": "Semantic index",
   "建索引中…": "Building the index…",
-  "重建中（原来 {0} 条）": "Rebuilding (was {0} entries)",
+  "加载模型中…": "Loading the model…",
   "后台运行，关闭": "Run in the background; close",
   "建好了：{0} 条，召回即刻生效": "Done: {0} entries; recall takes effect at once",
   "没有要索引的条目": "No entries to index",

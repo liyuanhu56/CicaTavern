@@ -9957,7 +9957,7 @@ const rebuildRag = guard(async card => {
   if (!state.modelReady) return toast(t`本地没有 RAG 模型（models/rag/），建不了索引`, 8000)
   await api(`/api/cards/${card.id}/rag`, { method: 'POST' })
   const bar = el('progress', { max: Math.max(1, state.total || 1), value: 0 })
-  const line = el('p', { class: 'hint', text: state.ready ? t`重建中（原来 ${state.entries} 条）` : t`建索引中…` })
+  const line = el('p', { class: 'hint', text: state.building ? t`加载模型中…` : t`建索引中…` })
   const dialog = el('dialog', { class: 'dialog', 'aria-label': t`语义索引` }, [
     el('h3', { text: t`正在建语义索引` }),
     el('p', { class: 'hint', text: card.name }),
@@ -9979,7 +9979,7 @@ const rebuildRag = guard(async card => {
     }
     bar.max = Math.max(1, now.total)
     bar.value = now.at
-    line.textContent = `${now.at}/${now.total}`
+    line.textContent = now.phase === 'loading' ? t`加载模型中…` : `${now.at}/${now.total}`
     await new Promise(resolve => setTimeout(resolve, 2000))
   }
   dialog.remove()
