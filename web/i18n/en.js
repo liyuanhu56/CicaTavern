@@ -9179,7 +9179,6 @@ export default {
   " · 已停用": " · off",
   "世界书里的图": "Pictures in the worldbook",
   "没有匹配的图片。": "No pictures match.",
-  "这张卡没有图片。": "This card has no pictures.",
   "没有匹配的条目。": "No entries match.",
   "这一页没有东西。": "Nothing on this page.",
   "这个对话还没有数据：先聊几轮，总览就有东西了。": "Nothing here yet for this chat: talk a few rounds and the overview fills up.",
@@ -9213,5 +9212,7 @@ export default {
   "RAG 召回 {0} 条": "RAG recalls {0}",
   "RAG 召回条数上限": "RAG recall limit",
   "世界书 RAG 语义检索（本地 bge 模型，只发相关的条目）": "Worldbook RAG (local bge model; only the relevant entries go out)",
-  "打开后，每轮发请求前先在本地算一遍：世界书里和最近对话最相关的几条（上限在这里设，不管蓝灯绿灯）替代关键词命中发出去，省 token。每张卡第一次用时先建向量索引（后台，几分钟，大卡更久），编辑过的条目自动重嵌。需要本地模型（应用内置或 models/rag/），开启后每轮出字前多等一两秒。也可以在卡片菜单里「重建语义索引」手动建。": "With it on, the phone works out locally which worldbook entries are nearest to the recent story (the limit is set here, whatever their light) and those go out instead of the keyword hits, saving tokens. Each card builds its vector index the first time (in the background, a few minutes, longer for a large card) and edited entries are re-embedded on their own. Needs the local model (built into the app, or models/rag/); each turn waits a second or two more before the reply starts. You can also build it by hand from a card's menu.",
+  "打开后，每轮发请求前先在本地算一遍：世界书里和最近对话最相关的几条（上限在这里设，不管蓝灯绿灯）替代关键词命中发出去，省 token。每张卡第一次用时先建向量索引（后台跑：几百条的卡几分钟，几千段的超大卡要更久，期间进度窗一直动），编辑过的条目自动重嵌，没改过的直接复用。需要本地模型（应用内置或 models/rag/），开启后每轮出字前多等一两秒。也可以在卡片菜单里「重建语义索引」手动建。": "With it on, the phone works out locally which worldbook entries are nearest to the recent story (the limit is set here, whatever their light) and those go out instead of the keyword hits, saving tokens. Each card builds its vector index the first time (in the background: a few minutes for a card of a few hundred entries, longer for an oversized one with thousands of chunks — the progress window keeps moving meanwhile), edited entries are re-embedded on their own, untouched ones are reused. Needs the local model (built into the app, or models/rag/); each turn waits a second or two more before the reply starts. You can also build it by hand from a card's menu.",
+  "这张卡没有能直接显示的图。": "This card has no pictures the reader can show.",
+  "卡的图多半存在它自带的脚本里（终端不运行卡的代码；有些卡的界面自己从网上取图），或要靠导入图片包。给卡配上立绘或界面图后这里就能看：卡片菜单 → 角色名册、配图设置。": "A card's pictures mostly live inside its own scripts (the terminal runs no card code; some cards' interfaces fetch them online), or arrive with an imported picture pack. Once the card has sprites or interface pictures of its own, they show here: card menu → cast, picture settings.",
 }

@@ -2,13 +2,18 @@
 // prompt instead of the keyword-hit ones, whatever colour their light is — the point is
 // sending fewer, more relevant entries (省 token).
 //
-// The algorithm and the models are the ones RPClient (libs/rag) ships: BAAI bge-large-zh-v1.5
-// int8 ONNX, WordPiece over vocab.txt, CLS pooling, L2-normalised 1024-d vectors, cosine
+// The algorithm is the one RPClient (libs/rag) ships, with BAAI bge-small-zh-v1.5
+// int8 ONNX instead of its bge-large: on a phone the large one costs about a gigabyte
+// resident and its session build froze the whole Node service (the progress window sat
+// at 加载模型中 for minutes — same SoC measured the small one: session 0.4s, ~0.04s a
+// chunk against the large's 1.4s, and the index of a 707-entry card builds in well under
+// a minute). WordPiece over vocab.txt (the same 21128-token BERT vocab the bge-zh family
+// shares), CLS pooling, L2-normalised 512-d vectors, cosine
 // ranking with a 0.35 floor, chunking by sentence into 480-char blocks with a 64-char overlap,
 // the query built from the player's input plus the last few lines of the story. Inference runs
 // here in Node through onnxruntime-web's WASM (no native module: the same build works in the
 // app's nodejs-mobile and on the desktop). The session is loaded on demand and freed a few
-// minutes after the last use — it costs about a gigabyte while resident.
+// minutes after the last use.
 //
 // The index is a cache: data/rag/<cardId>.json, vectors keyed by entry hash, so a card's edits
 // only re-embed what changed. Nothing in it is authoritative; delete the file and it rebuilds.
@@ -25,9 +30,9 @@ const DIR = path.dirname(fileURLToPath(import.meta.url))
 // models/rag/ next to the project root (desktop); on the phone it comes from the staged assets
 // (files/nodejs-project/models/rag, extracted by NodeRuntime). Checked in order.
 const MODEL_DIRS = [path.join(DIR, '..', 'models', 'rag'), path.join(DIR, '..', '..', 'models', 'rag')]
-export const RAG_MODEL_ID = 'bge-large-zh-v1.5-int8'
+export const RAG_MODEL_ID = 'bge-small-zh-v1.5-int8'
 const MODEL_ID = RAG_MODEL_ID
-const DIM = 1024
+const DIM = 512
 const MAX_SEQ = 256
 const MAX_CHARS_PER_WORD = 100
 // Chunking (RPClient RagChunker): sentence blocks of at most these chars, the next block repeats this many.
@@ -40,8 +45,8 @@ const QUERY_CHARS = 512
 const RECENT_LINES = 3
 // How long the ONNX session stays loaded after the last use before it is freed.
 const SESSION_IDLE_MS = 5 * 60 * 1000
-// A file with another version or model is stale and rebuilds.
-const INDEX_VERSION = 2
+// A file with another version or model is stale and rebuilds. v3: the model changed to bge-small-zh.
+const INDEX_VERSION = 3
 
 const CJK = /[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF]/
 const PUNCT = /[.,!?;:%()[\]{}<>"'`~@#$%^&*+=|\\/。！？；：，、（）【】《》“”‘’…—·]/
@@ -267,7 +272,7 @@ export function createRag(store, { tellPages = () => {} } = {}) {
     running.set(cardId, state)
     tellPages({ kind: 'rag', id: cardId, building: true, ...state })
     try {
-      // 模型加载（读 ~330MB + 建会话，手机上要几秒到几十秒）单独报：进度窗显示「加载模型中…」而不是 0/707 停着。
+      // 模型加载（读 ~24MB + 建会话）单独报：进度窗先显示「加载模型中…」，建好会话就进逐条计数。
       await loadSession()
       state.phase = 'embedding'
       for (const w of wanted) {

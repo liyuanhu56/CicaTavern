@@ -197,7 +197,10 @@ export function initReader({ el, api }) {
       if (byPage.has(p.key)) pages.push({ key: p.key, label: p.label })
     }
     if (byPage.has('other')) pages.push({ key: 'other', label: t`其他` })
-    if (characters.some(c => c.sprite) || imageList.length || entryPictures.length) pages.push({ key: 'pictures', label: t`图片` })
+    // The page is there whenever there is something to show — or whenever the card carries scripts, whose art the
+    // reader does not run (墮天特区 keeps its 立绘 inside its own terminal script, which fetches them online). The
+    // empty page then says where the card's pictures actually live instead of looking broken.
+    if (characters.some(c => c.sprite) || imageList.length || entryPictures.length || card.helperScripts) pages.push({ key: 'pictures', label: t`图片` })
     if (stateRows.length || chatVarRows.length) pages.push({ key: 'vars', label: t`变量` })
 
     const list = node('div', { class: 'term-list' })
@@ -238,7 +241,10 @@ export function initReader({ el, api }) {
       const pictures = hits(imageList.map(item => ({ name: item.name, src: pictureUrl('images', item.file) })))
       const fromBook = hits(entryPictures)
       list.append(...[showPictures(people, t`立绘`), showPictures(pictures, t`界面图`), showPictures(fromBook, t`世界书里的图`)].filter(Boolean))
-      if (!list.childElementCount) list.append(node('p', { class: 'hint', text: q ? t`没有匹配的图片。` : t`这张卡没有图片。` }))
+      if (!list.childElementCount) list.append(
+        node('p', { class: 'hint', text: q ? t`没有匹配的图片。` : t`这张卡没有能直接显示的图。` }),
+        ...(q ? [] : [node('p', { class: 'hint', text: t`卡的图多半存在它自带的脚本里（终端不运行卡的代码；有些卡的界面自己从网上取图），或要靠导入图片包。给卡配上立绘或界面图后这里就能看：卡片菜单 → 角色名册、配图设置。` })]),
+      )
     }
 
     const sectionBlock = (section, hits) => node('details', { class: 'term-section', open: hits.length <= 8 }, [

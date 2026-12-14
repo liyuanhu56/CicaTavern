@@ -24,7 +24,7 @@ await cp(path.join(root, 'server'), path.join(out, 'server'), { recursive: true,
 const ttsPayload = path.join(root, 'android', 'vendor', 'tts-payload', 'zh-huayan')
 // 世界书 RAG 的向量模型 (scripts/stage-models.mjs 下载)：进 assets，手机上解到 files/nodejs-project/models/rag。
 try {
-  await stat(path.join(root, 'models', 'rag', 'bge-large-zh-v1.5-int8.onnx'))
+  await stat(path.join(root, 'models', 'rag', 'bge-small-zh-v1.5-int8.onnx'))
   await cp(path.join(root, 'models', 'rag'), path.join(out, 'models', 'rag'), { recursive: true })
 } catch {
   console.warn('[stage-node] 没有 RAG 模型（先跑 node scripts/stage-models.mjs）：这个包里 RAG 开不了')

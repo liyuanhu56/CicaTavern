@@ -2,23 +2,29 @@
 // Android CI (before the Gradle build) and by hand for the desktop:
 //   node scripts/stage-models.mjs
 //
-//   models/rag/               bge-large-zh-v1.5 int8 + vocab.txt  — 世界书 RAG (server/rag.mjs)
+//   models/rag/               bge-small-zh-v1.5 int8 + vocab.txt  — 世界书 RAG (server/rag.mjs)
 //   android/app/src/main/sherpa-jni/arm64-v8a/*.so               — offline TTS (MainActivity, Tts.kt)
 //   android/vendor/tts-payload/zh-huayan/                        — the piper voice, copied into the
 //     APK's assets (nodejs-project/tts/…) by android/scripts/stage-node.mjs
 //
 // Everything lands in gitignored paths; nothing here is committed. Existing files with the
 // expected size are kept, so re-running is cheap.
-import { mkdir, writeFile, readFile, access, stat, copyFile, rm as rmFile, readdir } from 'node:fs/promises'
+import { mkdir, writeFile, access, stat, copyFile, readdir } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-// RPClient ships the exact int8 bge this feature was built against; pinned to a commit.
+// bge-small-zh-v1.5 int8 (transformers.js 的量化导出): the phone-sized RAG embedder. The bge-large
+// int8 RPClient ships cost a gigabyte resident and froze phone builds (server/rag.mjs header);
+// the small one measures session 0.4s and ~0.04s a chunk on the same SoC.
+const BGE_URLS = [
+  'https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/main/onnx/model_quantized.onnx',
+  'https://hf-mirror.com/Xenova/bge-small-zh-v1.5/resolve/main/onnx/model_quantized.onnx',
+]
+const BGE_SIZE = 24010842
+// The bge-zh family shares one 21128-token BERT vocab; RPClient's copy is the one the pipeline was built against.
 const RPCLIENT = '774056c42a3d64e374b68d48f5f7c13ffd5f4ec8'
-const BGE_PARTS = ['00', '01', '02', '03'].map(part => `https://raw.githubusercontent.com/liyuanhu56/RPClient/${RPCLIENT}/app/src/main/assets/rag/bge-large-zh-v1.5-int8.onnx.${part}.part`)
-const BGE_SIZE = 327363707
 const VOCAB_URL = `https://raw.githubusercontent.com/liyuanhu56/RPClient/${RPCLIENT}/app/src/main/assets/rag/vocab.txt`
 const SHERPA_VERSION = 'v1.10.30'
 const SHERPA_ANDROID_URL = `https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_VERSION}/sherpa-onnx-${SHERPA_VERSION}-android.tar.bz2`
@@ -44,21 +50,17 @@ async function untarbz2(archive, into, strip = 0) {
   execFileSync('tar', ['-xjf', archive, '-C', into, `--strip-components=${strip}`])
 }
 
-// ---- 1. RAG: bge-large-zh int8, merged from RPClient's split parts.
-const bgePath = path.join(ragDir, 'bge-large-zh-v1.5-int8.onnx')
+// ---- 1. RAG: bge-small-zh int8, one file.
+const bgePath = path.join(ragDir, 'bge-small-zh-v1.5-int8.onnx')
 if (await sizeOf(bgePath) === BGE_SIZE) console.log('[stage-models] bge: 已有')
 else {
   await mkdir(ragDir, { recursive: true })
-  const parts = []
-  for (const [i, url] of BGE_PARTS.entries()) {
-    const part = path.join(ragDir, `.part${i}`)
-    if (await sizeOf(part) <= 0) await download(url, part)
-    parts.push(part)
+  let ok = false
+  for (const url of BGE_URLS) {
+    try { await download(url, bgePath); ok = true; break }
+    catch (err) { console.warn(`[stage-models] ${String(err.message ?? err)}：换下一个源`) }
   }
-  const buffers = []
-  for (const part of parts) buffers.push(await readFile(part))
-  await writeFile(bgePath, Buffer.concat(buffers))
-  for (const part of parts) await rmFile(part)
+  if (!ok) throw new Error('bge 下载失败：两个源都不通')
   const size = await sizeOf(bgePath)
   if (size !== BGE_SIZE) throw new Error(`bge 大小不对：${size}，应为 ${BGE_SIZE}`)
   console.log('[stage-models] bge: 就绪')
