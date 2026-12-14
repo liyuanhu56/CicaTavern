@@ -80,7 +80,8 @@ android {
 
     sourceSets {
         main {
-            jniLibs.srcDirs = ["${nodeMobile}/bin"]
+            // nodejs-mobile's libnode.so + the offline-TTS native libs (sherpa-onnx, scripts/stage-models.mjs).
+            jniLibs.srcDirs = ["${nodeMobile}/bin", 'src/main/sherpa-jni']
         }
     }
 

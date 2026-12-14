@@ -18,7 +18,8 @@
   },
   "dependencies": {
     "quickjs-emscripten": "^0.32.0",
-    "yaml": "^2.9.0"
+    "yaml": "^2.9.0",
+    "onnxruntime-web": "^1.31.1"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",

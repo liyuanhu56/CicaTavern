@@ -42,6 +42,12 @@ jobs:
       - name: Runtime dependencies
         run: npm install --omit=dev --no-audit --no-fund
 
+      # 离线功能的大文件 (世界书 RAG 的 bge 模型、朗读的 piper 语音与 sherpa 库)，约 400MB:
+      # downloaded per build, nothing of them is committed (scripts/stage-models.mjs).
+      - name: Models and offline-TTS payload
+        run: node scripts/stage-models.mjs
+
+
       - name: nodejs-mobile prebuilt
         run: |
           curl -fsSL -o /tmp/nm.zip \

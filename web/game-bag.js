@@ -6,7 +6,7 @@ import { raisedPower, raisesOn, refinedWords, showEvolved, shownName, talentWord
 import { guardOn, pinnedOf, pinsOf } from '/shared/game/sheet.js'
 import { INSIGHT_NEEDS, MAX_PINNED, cleanInsight, pinShown } from '/shared/game/guard.js'
 
-const TABS = () => [['self', t`角色`], ['party', t`队伍`], ['growth', t`成长`], ['bag', t`背包`], ['quests', t`任务`], ['map', t`地图`], ['deeds', t`成就`], ['sound', t`声音`]]
+const TABS = () => [['self', t`角色`], ['party', t`队伍`], ['growth', t`成长`], ['bag', t`背包`], ['quests', t`任务`], ['plot', t`剧情表`], ['map', t`地图`], ['deeds', t`成就`], ['sound', t`声音`]]
 const LAYER_WORDS = () => [['effects', t`音效`], ['ambience', t`环境音`], ['music', t`音乐`]]
 const MODE_WORDS = () => [['all', t`列表循环`], ['shuffle', t`随机播放`], ['one', t`单曲循环`]]
 const MAX_TRACK = 28 * 1024 * 1024
@@ -25,6 +25,24 @@ export function openBag({ el, api, toast, chat: firstChat, tab: firstTab = 'self
   let book = firstBook
   let chat = firstChat
   let tab = firstTab
+  // 剧情表: the card's own quest/event sections from its worldbook, read once per open, in the
+  // background; [[title, items]] in the book's order.
+  let plotSections = null
+  api(`/api/cards/${chat.cardId}/book`).then(({ entries }) => {
+    const map = new Map()
+    for (const entry of entries ?? []) {
+      if (entry.enabled === false) continue
+      const comment = String(entry.comment ?? '').trim()
+      const head = comment.split('/')[0] ?? ''
+      if (!/委托|事件|剧情|任务|目标/.test(head) || !comment) continue
+      if (!map.has(head)) map.set(head, [])
+      map.get(head).push(comment)
+    }
+    if (map.size) {
+      plotSections = [...map]
+      if (tab === 'plot') render()
+    }
+  }).catch(() => {})
   const body = el('div', { class: 'bag-body' })
   const tabs = el('div', { class: 'bag-tabs', role: 'tablist' })
   const said = (key, fallback) => book.words?.[key] || fallback
@@ -457,6 +475,48 @@ export function openBag({ el, api, toast, chat: firstChat, tab: firstTab = 'self
     ]
   }
 
+  /**
+   * 剧情表: what has happened and what is set to happen. Offline it grows from the card's own
+   * worldbook (the 委托/事件/剧情 sections, the same data the terminal reader shows); where the
+   * model maintains an 事件 list in the state (MVU), those dynamic entries come first, newest
+   * last, so the two together are one timeline.
+   */
+  function plotPage() {
+    // The raw MVU state of the latest reply (game-play reads the same), plus the card's static sections.
+    const reply = chat.path.findLast(node => node.role === 'assistant')
+    const state = reply?.state ?? {}
+    // The model's own event list: state keys named 事件/剧情 (string or array, newest last).
+    const dynamic = []
+    const dig = (value, path) => {
+      if (value == null || dynamic.length > 60) return
+      if (Array.isArray(value)) { value.forEach((one, i) => dig(one, `${path}[${i}]`)); return }
+      if (typeof value === 'object') { for (const [k, v] of Object.entries(value)) dig(v, path ? `${path}.${k}` : k); return }
+      const name = path.split('.').pop()
+      if (/事件|剧情/.test(path) && String(value).length > 1) dynamic.push({ where: path, text: String(value) })
+      else if (/^(事件|剧情)[0-9]*$/.test(name ?? '')) dynamic.push({ where: path, text: String(value) })
+    }
+    dig(state, '')
+    const rows = []
+    if (dynamic.length) rows.push(el('h3', { text: t`已发生（变量记录）` }), ...dynamic.map(one =>
+      el('div', { class: 'bag-thing' }, [
+        el('span', { class: 'bag-name', text: one.text.length > 120 ? `${one.text.slice(0, 120)}…` : one.text }),
+        el('span', { class: 'hint', text: one.where }),
+      ])))
+    const sections = plotSections
+    if (sections) {
+      for (const [title, items] of sections) {
+        if (!items.length) continue
+        rows.push(el('h3', { text: t`${title}（${items.length}）` }), ...items.map(item =>
+          el('div', { class: 'bag-thing' }, el('span', { class: 'bag-name', text: item }))))
+      }
+    }
+    return [
+      el('p', { class: 'hint', text: t`上半是模型在变量里记的事件，下半是卡自带的委托与事件设定（世界书）。模型没记时只有下半。` }),
+      dynamic.length || sections ? null : el('p', { class: 'hint', text: t`还没有剧情可看：聊几轮后模型记下的事件会出现在这里。` }),
+      ...rows,
+    ]
+  }
+
   // A card's scenes, for the pictures: read when the map is first opened.
   let scenes = null
 
@@ -592,7 +652,7 @@ export function openBag({ el, api, toast, chat: firstChat, tab: firstTab = 'self
     if (tab === 'growth' && !grows()) tab = 'self'
     tabs.replaceChildren(...TABS().filter(([key]) => key !== 'growth' || grows()).map(([key, label]) => [key, key === 'party' ? said('party', label) : key === 'bag' ? said('bag', label) : label]).map(([key, label]) => el('button', { type: 'button', role: 'tab', 'aria-selected': String(key === tab), class: key === tab ? 'on' : '', text: label, onclick: () => { tab = key; render() } })))
     const growthPage = () => growth.growthPage({ el, sheet: sheet(), book, path: chat.path, go: next => { tab = next; render() } })
-    const page = { self: selfPage, party: partyPage, growth: growthPage, bag: bagPage, quests: questsPage, map: mapPage, deeds: deedsPage, sound: soundPage }[tab]
+    const page = { self: selfPage, party: partyPage, growth: growthPage, bag: bagPage, quests: questsPage, plot: plotPage, map: mapPage, deeds: deedsPage, sound: soundPage }[tab]
     body.replaceChildren(...page().filter(Boolean))
     if (tab === 'bag') sortThings()
   }

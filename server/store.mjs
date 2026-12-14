@@ -267,6 +267,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
   // Off unless asked for: a book read from a novel names its people in nearly every entry, and on, one name brought
   // half of a 437-entry book (about 49 000 characters) every turn.
   worldRecursion: 'off',
+  // 世界书 RAG 语义检索 (server/rag.mjs): on, the semantically nearest entries replace the keyword ones;
+  // ragRecall is the per-turn entry budget. Off unless asked: the first index build takes minutes.
+  ragOn: false,
+  ragRecall: 6,
   compaction: null, // 自动压缩: { auto, percent, cap, windows } (context.mjs cleanCompaction); null = its defaults
   memory: null, // 长期记忆（Beta）: { enabled, tidy: { enabled, every, model }, budget } (memory.mjs cleanMemory); null = all off
   toolPrompts: null, // 内置功能的附加提示词: { memory, check, forge, helper } (context.mjs cleanToolPrompts); null = none
@@ -468,6 +472,9 @@ export function createStore(root = defaultDataRoot(), { subscription = true, lan
         next.autoFillChoices = next.autoFillChoices !== false
         next.autoContinue = next.autoContinue !== false
         next.statePresent = next.statePresent !== false
+        next.ragOn = next.ragOn === true
+        if (!(next.ragRecall >= 1)) next.ragRecall = 6
+        else next.ragRecall = Math.min(20, Math.round(next.ragRecall))
         next.replyToTop = next.replyToTop !== false
         next.compaction = cleanCompaction(next.compaction)
         next.memory = cleanMemory(next.memory)

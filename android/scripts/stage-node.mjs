@@ -3,7 +3,8 @@
 // Server, web UI, the help docs (直连对话's 应用帮助, server/help.mjs), the Android entry and the runtime dependencies (yaml,
 // quickjs). Not the Agent SDK or Claude Code: the app uses provider APIs only.
 // Run by the Gradle build (preBuild), or by hand: node android/scripts/stage-node.mjs [outDir]
-import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { readdirSync } from 'node:fs'
 import path from 'node:path'
@@ -19,6 +20,23 @@ const MODULES = RUNTIME_MODULES
 await rm(out, { recursive: true, force: true })
 await mkdir(out, { recursive: true })
 await cp(path.join(root, 'server'), path.join(out, 'server'), { recursive: true, filter: publicFile })
+// 离线 TTS 的语音包 (scripts/stage-models.mjs downloaded it): piper zh_CN-huayan + its espeak data.
+const ttsPayload = path.join(root, 'android', 'vendor', 'tts-payload', 'zh-huayan')
+// 世界书 RAG 的向量模型 (scripts/stage-models.mjs 下载)：进 assets，手机上解到 files/nodejs-project/models/rag。
+try {
+  await stat(path.join(root, 'models', 'rag', 'bge-large-zh-v1.5-int8.onnx'))
+  await cp(path.join(root, 'models', 'rag'), path.join(out, 'models', 'rag'), { recursive: true })
+} catch {
+  console.warn('[stage-node] 没有 RAG 模型（先跑 node scripts/stage-models.mjs）：这个包里 RAG 开不了')
+}
+let ttsStaged = false
+try {
+  await stat(path.join(ttsPayload, 'zh_CN-huayan-medium.onnx'))
+  await cp(ttsPayload, path.join(out, 'tts', 'zh-huayan'), { recursive: true })
+  ttsStaged = true
+} catch {
+  console.warn('[stage-node] 没有语音包（先跑 node scripts/stage-models.mjs）：APK 不带离线朗读')
+}
 await cp(path.join(root, 'web'), path.join(out, 'web'), { recursive: true, filter: publicFile })
 await cp(path.join(root, 'docs', 'help'), path.join(out, 'docs', 'help'), { recursive: true })
 await cp(path.join(root, 'bin', 'android.mjs'), path.join(out, 'bin', 'android.mjs'))
@@ -26,13 +44,23 @@ for (const name of MODULES) {
   await cp(path.join(root, 'node_modules', name), path.join(out, 'node_modules', name), { recursive: true })
 }
 // "type": "module" makes web/shared/*.js load as ES modules, as on the desktop.
+// onnxruntime (web + common) runs the RAG inference on the phone (server/rag.mjs); staged when
+// installed, which the Android CI does right after the runtime dependencies.
+for (const name of ['onnxruntime-common', 'onnxruntime-web']) {
+  try {
+    await stat(path.join(root, 'node_modules', name))
+    await cp(path.join(root, 'node_modules', name), path.join(out, 'node_modules', name), { recursive: true })
+  } catch {
+    console.warn(`[stage-node] ${name} 没装：RAG 在这个包里跑不了`)
+  }
+}
 const pkg = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'))
 await writeFile(path.join(out, 'package.json'), JSON.stringify({ name: pkg.name, version: pkg.version, private: true, type: 'module' }, null, 2))
 
 // The app re-extracts the assets only when this changes (NodeRuntime.extractIfChanged): everything the phone's
 // Node loads, so a release that only bumps the version (package.json) or a dependency reaches it too.
 const hash = createHash('sha256')
-for (const dir of ['server', 'web', 'docs', 'bin', 'node_modules']) {
+for (const dir of ['server', 'web', 'docs', 'bin', 'node_modules', ...(ttsStaged ? ['tts'] : []), ...(existsSync(path.join(out, 'models')) ? ['models'] : [])]) {
   for (const file of readdirSync(path.join(out, dir), { recursive: true }).sort()) {
     const full = path.join(out, dir, String(file))
     try { hash.update(String(file)).update(await readFile(full)) } catch { /* a directory */ }

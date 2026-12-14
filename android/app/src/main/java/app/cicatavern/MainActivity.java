@@ -78,6 +78,8 @@ public class MainActivity extends Activity {
     // and `ttsNote` says why a reading may still be silent (the page shows it).
     private String ttsLang = "";
     private String ttsNote = "";
+    /** The page asked a reading to stop (stopSpeak): the block end that follows is an error, not a next-block trigger. */
+    private final java.util.concurrent.atomic.AtomicBoolean STOPPING = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -586,16 +588,31 @@ public class MainActivity extends Activity {
             return allowed(key) && ttsOk;
         }
 
-        /** { ok, lang, note }: why a reading may be silent (web/media.js shows the note once). */
+        /** { ok, lang, note, sherpa }: why a reading may be silent (web/media.js shows the note once). */
         @JavascriptInterface
         public String ttsInfo(String key) {
-            if (!allowed(key)) return "{\"ok\":false,\"lang\":\"\",\"note\":\"\"}";
-            return "{\"ok\":" + ttsOk + ",\"lang\":\"" + ttsLang + "\",\"note\":\"" + ttsNote.replace("\\", "").replace("\"", "'") + "\"}";
+            if (!allowed(key)) return "{\"ok\":false,\"lang\":\"\",\"note\":\"\",\"sherpa\":false}";
+            return "{\"ok\":" + ttsOk + ",\"lang\":\"" + ttsLang + "\",\"note\":\"" + ttsNote.replace("\\", "").replace("\"", "'") + "\",\"sherpa\":" + SherpaTts.ready(getFilesDir()) + "}";
         }
 
         @JavascriptInterface
         public void speak(String key, int id, String text, String lang, float rate) {
-            if (!allowed(key) || tts == null || text == null) return;
+            speakEx(key, id, text, lang, rate, 1f);
+        }
+
+        /** The same, with the page's 音量增益 (1 = unchanged). Prefer the offline engine: it needs no system voice pack. */
+        @JavascriptInterface
+        public void speakEx(String key, int id, String text, String lang, float rate, float gain) {
+            if (!allowed(key) || text == null) return;
+            STOPPING.set(false);
+            if (SherpaTts.ready(getFilesDir())) {
+                SherpaTts.speak(getFilesDir(), text, rate <= 0f ? 1f : rate, gain, () -> {
+                    said(id, STOPPING.get() ? "error" : "end");
+                    return true;
+                });
+                return;
+            }
+            if (tts == null) return;
             main.post(() -> {
                 // A card may ask for a language this engine lacks; speaking it would say nothing.
                 Locale want = lang == null || lang.isEmpty() ? Locale.forLanguageTag(ttsLang.isEmpty() ? "zh-CN" : ttsLang) : Locale.forLanguageTag(lang);
@@ -622,8 +639,12 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void stopSpeak(String key) {
-            if (!allowed(key) || tts == null) return;
-            main.post(tts::stop);
+            if (!allowed(key)) return;
+            STOPPING.set(true);
+            SherpaTts.stop();
+            main.post(() -> {
+                if (tts != null) tts.stop();
+            });
         }
 
         /** The end of one block, to the page (web/media.js deviceSpeech). */

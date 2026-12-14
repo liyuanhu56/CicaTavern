@@ -45,6 +45,7 @@ import { initTemplates, templateSyntaxError } from './template.mjs'
 import { canonicalModel } from './models.mjs'
 import { createLedger } from './usage.mjs'
 import { cleanCardMedia, createMedia, drawChoiceOf } from './media.mjs'
+import { createRag } from './rag.mjs'
 import { crcOf, zipParts } from './update/zip.mjs'
 import { createCodexDrawing } from './codex-drawing.mjs'
 import { createAppearance, imageKind } from './appearance.mjs'
@@ -591,7 +592,9 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
   const platform = features.edition === 'android' ? '安卓' : process.platform === 'darwin' ? 'Mac' : process.platform === 'win32' ? 'Windows' : process.platform
   // 直连对话's tools (files): what waits for the player's yes is told to the open pages.
   const tools = createTools(store, { features, onPending: id => tellPages({ kind: 'tools', id }), guard: toolGuard })
-  const engine = createEngine(store, isolation, ledger, { subscription, rulebooks, app: { version: VERSION, platform }, tools })
+  // 世界书 RAG 语义检索 (server/rag.mjs): built per card in the background, its progress told to the pages.
+  const rag = createRag(store, { tellPages })
+  const engine = createEngine(store, isolation, ledger, { subscription, rulebooks, app: { version: VERSION, platform }, tools, rag })
   // 多端同步 (server/sync/, plans/36): its own port when this device lets others connect; started with the server.
   const sync = createSync(store, {
     features, isRunning: chatId => engine.isRunning(chatId), version: VERSION,
@@ -4291,6 +4294,23 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
         chunks.push(chunk)
       }
       return sendJson(res, 200, await savePackagePicture(store, packagePicture[1], packagePicture[2], Buffer.concat(chunks)))
+    }
+
+    // 世界书 RAG 语义检索: the card's index state, and a rebuild the page can ask for. The build
+    // runs in the background either way; the page watches /api/presence for { kind: 'rag', id }.
+    const ragStatus = /^\/api\/cards\/([\w-]+)\/rag$/.exec(url.pathname)
+    if (req.method === 'GET' && ragStatus) {
+      const id = ragStatus[1]
+      await store.getCard(id)
+      return sendJson(res, 200, { ...rag.status(id), ...await rag.stats(id) })
+    }
+    if (req.method === 'POST' && ragStatus) {
+      const id = ragStatus[1]
+      const card = await store.getCard(id)
+      const books = await booksForCard(store, card, await store.getSettings(), null)
+      await rag.forget(id)
+      rag.ensure(id, books).catch(() => {})
+      return sendJson(res, 200, { ...rag.status(id) })
     }
 
     // Slow media calls: closing the request (stop, page left) cancels the upstream work.

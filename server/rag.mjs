@@ -1,0 +1,345 @@
+// RAG 语义检索 (server/rag.mjs): the worldbook's semantically nearest entries go into the
+// prompt instead of the keyword-hit ones, whatever colour their light is — the point is
+// sending fewer, more relevant entries (省 token).
+//
+// The algorithm and the models are the ones RPClient (libs/rag) ships: BAAI bge-large-zh-v1.5
+// int8 ONNX, WordPiece over vocab.txt, CLS pooling, L2-normalised 1024-d vectors, cosine
+// ranking with a 0.35 floor, chunking by sentence into 480-char blocks with a 64-char overlap,
+// the query built from the player's input plus the last few lines of the story. Inference runs
+// here in Node through onnxruntime-web's WASM (no native module: the same build works in the
+// app's nodejs-mobile and on the desktop). The session is loaded on demand and freed a few
+// minutes after the last use — it costs about a gigabyte while resident.
+//
+// The index is a cache: data/rag/<cardId>.json, vectors keyed by entry hash, so a card's edits
+// only re-embed what changed. Nothing in it is authoritative; delete the file and it rebuilds.
+import { createRequire } from 'node:module'
+import { readFile, writeFile, mkdir, rename, rm } from 'node:fs/promises'
+import { accessSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { msg } from './i18n.mjs'
+
+const require = createRequire(import.meta.url)
+const DIR = path.dirname(fileURLToPath(import.meta.url))
+// models/rag/ next to the project root (desktop); on the phone it comes from the staged assets
+// (files/nodejs-project/models/rag, extracted by NodeRuntime). Checked in order.
+const MODEL_DIRS = [path.join(DIR, '..', 'models', 'rag'), path.join(DIR, '..', '..', 'models', 'rag')]
+export const RAG_MODEL_ID = 'bge-large-zh-v1.5-int8'
+const MODEL_ID = RAG_MODEL_ID
+const DIM = 1024
+const MAX_SEQ = 256
+const MAX_CHARS_PER_WORD = 100
+// Chunking (RPClient RagChunker): sentence blocks of at most these chars, the next block repeats this many.
+const CHUNK_CHARS = 480
+const CHUNK_OVERLAP = 64
+// Retrieval: no entry below this cosine comes in, whatever the budget.
+const MIN_SCORE = 0.35
+// Query: the player's input first, then the story's last lines, at most this many chars (RPClient RagQueryBuilder).
+const QUERY_CHARS = 512
+const RECENT_LINES = 3
+// How long the ONNX session stays loaded after the last use before it is freed.
+const SESSION_IDLE_MS = 5 * 60 * 1000
+// A file with another version or model is stale and rebuilds.
+const INDEX_VERSION = 2
+
+const CJK = /[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF]/
+const PUNCT = /[.,!?;:%()[\]{}<>"'`~@#$%^&*+=|\\/。！？；：，、（）【】《》“”‘’…—·]/
+const SENTENCE_END = '。！？.!?；;\n\r…'
+const CLOSING = '”’）)】]》>」』"'
+
+// ---------------------------------------------------------------- text pipeline
+
+/** BasicTokenizer: lower-case, CJK chars stand alone, punctuation splits (BertTokenizer.kt port). */
+export function basicTokens(text) {
+  const out = []
+  let buffer = ''
+  const flush = () => { if (buffer) { out.push(buffer); buffer = '' } }
+  for (const ch of String(text ?? '')) {
+    const low = ch.toLowerCase()
+    if (/\s/.test(low)) { flush(); out.push(' ') }
+    else if (CJK.test(low) || PUNCT.test(low)) { flush(); out.push(' ', low, ' ') }
+    else buffer += low
+  }
+  flush()
+  return out.join(' ').split(/\s+/).filter(Boolean)
+}
+
+/** WordPiece: greedy longest match, '##' continuations, one [UNK] for an unmatchable word. */
+export function makeTokenizer(vocab) {
+  const ids = new Map()
+  for (const [index, word] of vocab.entries()) if (word && !ids.has(word)) ids.set(word, index)
+  const unknown = ids.get('[UNK]')
+  const cls = ids.get('[CLS]')
+  const sep = ids.get('[SEP]')
+  if (unknown === undefined || cls === undefined || sep === undefined) throw new Error('models/rag/vocab.txt 缺少 [UNK]/[CLS]/[SEP]')
+  const piece = word => {
+    if (word.length > MAX_CHARS_PER_WORD) return [unknown]
+    const out = []
+    let start = 0
+    while (start < word.length) {
+      let end = word.length
+      let found
+      while (start < end) {
+        const candidate = start === 0 ? word.slice(start, end) : `##${word.slice(start, end)}`
+        found = ids.get(candidate)
+        if (found !== undefined) break
+        end -= 1
+      }
+      if (found === undefined) return [unknown]
+      out.push(found)
+      start = end
+    }
+    return out
+  }
+  return {
+    unknown, cls, sep, size: ids.size,
+    /** token ids with [CLS] … [SEP], cut to MAX_SEQ. */
+    encode(text) {
+      const content = []
+      for (const word of basicTokens(text)) content.push(...piece(word))
+      if (content.length > MAX_SEQ - 2) content.length = MAX_SEQ - 2
+      return [cls, ...content, sep]
+    },
+  }
+}
+
+/** Sentences: split after end marks, keeping trailing quotes with the sentence (RagSentenceSplitter port). */
+export function sentences(text) {
+  const text_ = String(text ?? '')
+  const out = []
+  let current = ''
+  let index = 0
+  const push = () => { const s = current.trim(); if (s) out.push(s); current = '' }
+  while (index < text_.length) {
+    const ch = text_[index]
+    current += ch
+    index += 1
+    if (!SENTENCE_END.includes(ch)) continue
+    while (index < text_.length && SENTENCE_END.includes(text_[index])) { current += text_[index]; index += 1 }
+    while (index < text_.length && CLOSING.includes(text_[index])) { current += text_[index]; index += 1 }
+    push()
+  }
+  push()
+  return out
+}
+
+/** The entry text as sentence blocks of ≤maxChars, each later block opening with the previous one's tail (≤overlap). */
+export function chunks(text, maxChars = CHUNK_CHARS, overlap = CHUNK_OVERLAP) {
+  const parts = sentences(text)
+  if (!parts.length) return []
+  const block = Math.max(1, maxChars - Math.max(0, overlap))
+  const blocks = []
+  let current = ''
+  const flush = () => { const s = current.trim(); if (s) blocks.push(s); current = '' }
+  for (const sentence of parts) {
+    for (let start = 0; start < sentence.length; start += block) {
+      const piece = sentence.slice(start, start + block)
+      if (current && current.length + piece.length > block) flush()
+      current += piece
+    }
+  }
+  flush()
+  if (blocks.length <= 1 || overlap <= 0) return blocks
+  const out = [blocks[0]]
+  for (let i = 1; i < blocks.length; i++) out.push(out[i - 1].slice(-Math.min(overlap, out[i - 1].length)) + blocks[i])
+  return out
+}
+
+/** The query text: the player's input first, then the story's last lines, tails kept, ≤QUERY_CHARS. */
+export function queryText(input, recent) {
+  const pieces = []
+  let budget = QUERY_CHARS
+  const take = (text, fromTail) => {
+    const clean = String(text ?? '').trim()
+    if (!clean || budget <= 0) return
+    const piece = clean.length > budget ? (fromTail ? clean.slice(clean.length - budget) : clean.slice(0, budget)) : clean
+    budget -= piece.length + 1 // the joining newline
+    pieces.push(piece)
+  }
+  take(input, false)
+  for (const line of (recent ?? []).slice(-RECENT_LINES).reverse()) take(line, true)
+  return pieces.join('\n')
+}
+
+/** Cosine of two L2-normalised vectors is their dot product. */
+export function cosine(a, b) {
+  let sum = 0
+  for (let i = 0; i < a.length; i++) sum += a[i] * b[i]
+  return sum
+}
+
+const hashOf = text => createHash('sha1').update(String(text ?? ''), 'utf8').digest('hex').slice(0, 12)
+const vecB64 = vec => Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength).toString('base64')
+const vecOf = b64 => { const buf = Buffer.from(b64, 'base64'); return new Float32Array(buf.buffer, buf.byteOffset, DIM) }
+const exists = p => { try { accessSync(p); return true } catch { return false } }
+
+// ---------------------------------------------------------------- the service
+
+export function createRag(store, { tellPages = () => {} } = {}) {
+  const dir = path.join(store.dirs.root, 'rag')
+  const fileOf = cardId => path.join(dir, `${cardId}.json`)
+  // One index in memory (the last card asked about): a chat asks every turn, the file is a few megabytes.
+  let cache = null
+  // Cards with a build running: cardId → { at, total }.
+  const running = new Map()
+  // The inference session, loaded on demand, freed after a few minutes of quiet.
+  let ort = null
+  let session = null
+  let tokenizer = null
+  let sessionTimer = null
+
+  const modelDir = MODEL_DIRS.find(dir => exists(path.join(dir, `${MODEL_ID}.onnx`)) && exists(path.join(dir, 'vocab.txt')))
+  const modelMissing = () => !modelDir
+
+  function dropSession() {
+    try { session?.release?.() } catch { /* already gone */ }
+    session = null
+    tokenizer = null
+  }
+
+  async function loadSession() {
+    if (session) { clearTimeout(sessionTimer); sessionTimer = setTimeout(dropSession, SESSION_IDLE_MS); return }
+    if (modelMissing()) throw httpError404()
+    ort = ort ?? require('onnxruntime-web')
+    ort.env.wasm.numThreads = 1
+    ort.env.wasm.proxy = false
+    // require.resolve lands on a file inside dist/: the wasm loader lives beside it.
+    // ORT joins this prefix by plain string concatenation, so it must end with the separator.
+    ort.env.wasm.wasmPaths = path.dirname(require.resolve('onnxruntime-web')) + path.sep
+    const data = await readFile(path.join(modelDir, `${MODEL_ID}.onnx`))
+    session = await ort.InferenceSession.create(data, { executionProviders: ['wasm'] })
+    const vocab = (await readFile(path.join(modelDir, 'vocab.txt'), 'utf8')).split('\n').map(line => line.replace(/\r$/, '')).filter(Boolean)
+    tokenizer = makeTokenizer(vocab)
+    clearTimeout(sessionTimer)
+    sessionTimer = setTimeout(dropSession, SESSION_IDLE_MS)
+  }
+
+  const httpError404 = () => Object.assign(new Error(msg`本地没有 RAG 模型（models/rag/）：先跑 node scripts/stage-models.mjs`), { status: 400 })
+
+  /** One text → one normalised vector. */
+  async function embed(text) {
+    await loadSession()
+    const ids = tokenizer.encode(text)
+    const len = ids.length
+    const results = await session.run({
+      input_ids: new ort.Tensor('int64', BigInt64Array.from(ids.map(BigInt)), [1, len]),
+      attention_mask: new ort.Tensor('int64', BigInt64Array.from({ length: len }, () => 1n), [1, len]),
+      token_type_ids: new ort.Tensor('int64', BigInt64Array.from({ length: len }, () => 0n), [1, len]),
+    })
+    const output = results[session.outputNames[0]]
+    const dim = output.dims[2]
+    const vec = new Float32Array(output.data.slice(0, dim))
+    let norm = 0
+    for (const v of vec) norm += v * v
+    norm = Math.sqrt(norm) || 1
+    for (let i = 0; i < dim; i++) vec[i] /= norm
+    return vec
+  }
+
+  /** The entries worth embedding: enabled, with content, not the 常驻 ones (those are in the prefix anyway). */
+  function indexable(books) {
+    const out = []
+    for (const book of books ?? []) {
+      for (const entry of book.entries ?? []) {
+        if (entry.enabled === false || entry.constant === true || entry.initvar === true) continue
+        const text = String(entry.content ?? '').trim()
+        if (!text) continue
+        out.push({ ref: `${book.id}:${entry.uid}`, book: book.name ?? book.id, comment: entry.comment ?? '', text, hash: hashOf(`${entry.comment ?? ''}\u0000${text}`) })
+      }
+    }
+    return out
+  }
+
+  /** Build or refresh the card's index in the background. Resolves when the build ends (or never starts). */
+  async function ensure(cardId, books) {
+    if (running.has(cardId) || modelMissing()) return
+    const wanted = indexable(books)
+    let saved = null
+    try { saved = JSON.parse(await readFile(fileOf(cardId), 'utf8')) } catch { saved = null }
+    if (saved?.v === INDEX_VERSION && saved.model === MODEL_ID) {
+      const known = new Map((saved.parts ?? []).map(part => [part.ref, part.hash]))
+      if (known.size === wanted.length && wanted.every(w => known.get(w.ref) === w.hash)) return
+    }
+    running.set(cardId, { at: 0, total: wanted.length })
+    tellPages({ kind: 'rag', id: cardId })
+    try {
+      const old = new Map((saved?.parts ?? []).map(part => [part.ref, part]))
+      const parts = []
+      for (const w of wanted) {
+        const part = old.get(w.ref)
+        if (part && part.hash === w.hash && Array.isArray(part.chunks)) { parts.push(part); continue }
+        const vectors = []
+        for (const piece of chunks(w.text)) vectors.push({ h: hashOf(piece), v: vecB64(await embed(piece)) })
+        parts.push({ ref: w.ref, book: w.book, hash: w.hash, chunks: vectors })
+        const state = running.get(cardId)
+        if (state) {
+          state.at += 1
+          if (state.at % 20 === 0 || state.at === wanted.length) tellPages({ kind: 'rag', id: cardId })
+        }
+      }
+      await mkdir(dir, { recursive: true })
+      const file = { v: INDEX_VERSION, model: MODEL_ID, dim: DIM, builtAt: Date.now(), parts }
+      const tmp = `${fileOf(cardId)}.tmp`
+      await writeFile(tmp, JSON.stringify(file))
+      await rename(tmp, fileOf(cardId))
+      if (cache?.cardId === cardId) cache = { cardId, file }
+    } finally {
+      running.delete(cardId)
+      tellPages({ kind: 'rag', id: cardId })
+    }
+  }
+
+  /**
+   * The card's semantically nearest entries, or null while there is no usable index (the caller
+   * keeps its keyword hits and asks ensure() to build in the background).
+   */
+  async function recall(cardId, books, input, recent, { topK = 6 } = {}) {
+    if (running.has(cardId)) return null
+    let file = cache?.cardId === cardId ? cache.file : null
+    if (!file) {
+      try { file = JSON.parse(await readFile(fileOf(cardId), 'utf8')) } catch { return null }
+      if (!file || file.v !== INDEX_VERSION || file.model !== MODEL_ID) return null
+      cache = { cardId, file }
+    }
+    const parts = file.parts ?? []
+    if (!parts.length) return []
+    const vector = await embed(queryText(input, recent))
+    // Per entry keep its best chunk, drop the noise, sort stably, cut to the budget.
+    const best = new Map()
+    for (const part of parts) {
+      for (const chunk of part.chunks ?? []) {
+        const score = cosine(vector, vecOf(chunk.v))
+        if (!(score >= MIN_SCORE)) continue
+        const previous = best.get(part.ref)
+        if (previous === undefined || score > previous.score) best.set(part.ref, { ref: part.ref, score })
+      }
+    }
+    const byBook = new Map((books ?? []).flatMap(book => (book.entries ?? []).map(entry => [`${book.id}:${entry.uid}`, entry])))
+    return [...best.values()]
+      .sort((a, b) => b.score - a.score || (a.ref < b.ref ? -1 : 1))
+      .slice(0, Math.max(1, Math.trunc(Number(topK)) || 6))
+      .map(hit => ({ ref: hit.ref, entry: byBook.get(hit.ref), score: hit.score }))
+      .filter(hit => hit.entry)
+  }
+
+  function status(cardId) {
+    const run = running.get(cardId)
+    return { building: Boolean(run), at: run?.at ?? 0, total: run?.total ?? 0, modelReady: !modelMissing() }
+  }
+
+  async function stats(cardId) {
+    try {
+      const file = JSON.parse(await readFile(fileOf(cardId), 'utf8'))
+      return { ready: file.v === INDEX_VERSION && file.model === MODEL_ID, entries: file.parts?.length ?? 0, builtAt: file.builtAt ?? 0 }
+    } catch { return { ready: false, entries: 0, builtAt: 0 } }
+  }
+
+  async function forget(cardId) {
+    running.delete(cardId)
+    if (cache?.cardId === cardId) cache = null
+    await rm(fileOf(cardId), { force: true })
+  }
+
+  return { ensure, recall, status, stats, forget, MODEL_DIRS, MODEL_ID }
+}

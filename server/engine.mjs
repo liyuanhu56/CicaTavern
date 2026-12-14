@@ -302,8 +302,10 @@ const helpOn = chat => chat.cardId === DIRECT_CARD && chat.appHelp !== false
  * @param app - { version, platform } of this install, for 应用帮助 (help.mjs helpSystem).
  * @param tools - createTools() (tools/index.mjs): what a 直连对话 may use of files; null in tests without.
  */
-export function createEngine(store, isolation, ledger = null, { subscription = null, rulebooks = null, app = { version: '', platform: '' }, tools = null } = {}) {
+export function createEngine(store, isolation, ledger = null, { subscription = null, rulebooks = null, app = { version: '', platform: '' }, tools = null, rag = null } = {}) {
   const running = new Map()
+  // Cards whose RAG recall failed this run: the first failure is said, the rest stay quiet (engine builds it below).
+  const ragTold = new Set()
   // The card's own scripts that follow its variables (card-scripts.mjs): around each reply's update. Those the player
   // has let call the model (Tavern Helper generate) get it here.
   const cardScripts = cardScriptsFor(store)
@@ -490,6 +492,21 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       return windows.get(depth)
     }
     const hits = triggeredEntries(turnBooks, scanFor, newSession ? new Set() : recentRefs(seen, settings.reinjectAfter), { recursion: settings.worldRecursion })
+    // RAG 语义检索 (设置 → 扫描 → ragOn): the semantically nearest entries replace the keyword
+    // ones, their light ignored (server/rag.mjs). While the card's index is missing or building,
+    // the keyword hits go as usual and the build runs in the background.
+    let lore = hits
+    if (rag && settings.ragOn && turnBooks.some(book => (book.entries ?? []).length)) {
+      try {
+        const recent = story.slice(-3).map(node => (node.role === 'user' ? node.text : node.display ?? node.text))
+        const recalled = await rag.recall(chat.cardId, turnBooks, said, recent, { topK: settings.ragRecall })
+        if (recalled) lore = recalled
+        else rag.ensure(chat.cardId, turnBooks).catch(() => {})
+      } catch (error) {
+        // 没有本地模型或推理失败：这一轮照旧发关键词命中，只在诊断里说一次。
+        if (!ragTold.has(chat.cardId)) { ragTold.add(chat.cardId); console.warn('[RAG]', error.message) }
+      }
+    }
     const dynamic = dynamicEntries(turnBooks)
     // A card that feeds its own variables through a dynamic entry
     // ({{format_message_variable::stat_data}}) does not need our state block too.
@@ -511,7 +528,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       .map(item => (item.title ? `【${item.title}】\n${item.text}` : item.text))
       .join('\n\n')
     // A keyword entry whose template (an @@if) printed nothing was not sent, so it is not recorded either.
-    const sent = hits.map(hit => ({ ref: hit.ref, entry: hit.entry, item: render(hit.entry) })).filter(hit => hit.item.text)
+    const sent = lore.map(hit => ({ ref: hit.ref, entry: hit.entry, item: render(hit.entry) })).filter(hit => hit.item.text)
     const deepConstant = atDepth ? deepConstantEntries(turnBooks).map(entry => ({ entry, item: render(entry) })).filter(hit => hit.item.text) : []
     const templated = card.depthPrompt && hasEjs(card.depthPrompt) ? templateText(session(), card.depthPrompt, templateErrors, msg`角色备注`) : card.depthPrompt
     const note = templated && hasWriteMacros(templated) ? session().variableMacros(templated) : templated

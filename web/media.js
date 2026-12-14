@@ -195,15 +195,17 @@ const deviceSpeech = (() => {
     else speaking.onerror?.({ error: 'device' })
   })
   return {
-    // Why a reading may be silent (no voice pack, or none for Chinese): '' when the phone can speak.
-    note: info.ok === false ? t`手机没有可用的语音，朗读会没有声音。` : (info.note || ''),
+    // Why a reading may be silent (no voice pack, or none for Chinese): '' when the phone can speak —
+    // the offline sherpa voice in the APK needs no system pack, so it silences the note too.
+    note: info.sherpa ? '' : (info.ok === false ? t`手机没有可用的语音，朗读会没有声音。` : (info.note || '')),
     // One voice: the phone's own. Its name is what a `browser:` reference matches, nothing more to choose from.
     getVoices: () => [{ name: t`设备语音`, lang: 'zh-CN', default: true }],
     addEventListener: () => {},
     speak(utterance) {
       const id = ++seq
       current = { id, onend: utterance.onend, onerror: utterance.onerror }
-      native.speak(key, id, utterance.text, utterance.lang || 'zh-CN', Number(utterance.rate) || 1)
+      // speakEx prefers the offline sherpa voice when the APK ships one; gain is the reading's volume.
+      ;(native.speakEx ?? native.speak.bind(native))(key, id, utterance.text, utterance.lang || 'zh-CN', Number(utterance.rate) || 1, Number(utterance.volume) || 1)
     },
     cancel() {
       current = null

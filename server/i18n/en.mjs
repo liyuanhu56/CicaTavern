@@ -1665,6 +1665,7 @@ export default {
   "这个已经有自己的发布记录（「{0}」），不能再接上另一个": "This already has its own publishing record (“{0}”) and can't take another",
   "「{0}」原来的东西还在这台设备上：要挪过来得先确认": "What “{0}” was published from is still on this device: moving it here needs confirming first",
   "「{0}」已经发布过「{1}」：先接上它的发布记录再发新版本，或者换个条目名": "“{0}” was already published as “{1}”: link to its publishing record first and publish a new version, or choose another item name",
+  "本地没有 RAG 模型（models/rag/）：先跑 node scripts/stage-models.mjs": "no local RAG model (models/rag/): run node scripts/stage-models.mjs first",
 }
 
 // Whole messages from the modules bin/launch.mjs loads on its own (store.mjs,
