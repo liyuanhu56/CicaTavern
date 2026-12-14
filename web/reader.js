@@ -97,13 +97,14 @@ export function initReader({ el, api }) {
     }
     // The chat the page has open, not the first one the card has: the variables read here are the ones the
     // conversation is at, so the terminal and the story are the same. A chat of another card is not this one's.
+    // frameInfo brings the card's asset index (立绘, 界面图), the one its own frames use.
     try {
       const open = current && (!current.cardId || current.cardId === card.id) ? current.id : null
-      if (open) chat = await api(`/api/chats/${open}`)
+      if (open) chat = await api(`/api/chats/${open}?frameInfo=1`)
       else {
         const chats = await api(`/api/chats?cardId=${encodeURIComponent(card.id)}`)
         const first = (chats ?? [])[0]
-        if (first) chat = await api(`/api/chats/${first.id}`)
+        if (first) chat = await api(`/api/chats/${first.id}?frameInfo=1`)
       }
     } catch {
       chat = null
@@ -125,6 +126,57 @@ export function initReader({ el, api }) {
     const chatVarRows = chat?.frameVars ? flatten(chat.frameVars) : []
     const quick = stateRows.filter(r => !r.path.includes('.') && !r.path.includes('[') && r.value.length <= 120)
 
+    // 图片: the chat's asset index, the one the card's own frames use. Who has a 立绘, and the card's 界面图.
+    const assets = chat?.frameInfo?.assets ?? chat?.assets ?? null
+    const characters = Array.isArray(assets?.characters) ? assets.characters : []
+    const listed = list => (Array.isArray(list) ? list.filter(item => item && item.name && item.file) : [])
+    const imageList = listed(assets?.images)
+    const pictureUrl = (kind, file) => (file ? `/api/${kind}/${encodeURIComponent(card.id)}/${encodeURIComponent(file)}` : '')
+    const keyOf = name => String(name ?? '').trim().toLowerCase()
+    const characterOf = name => {
+      const want = keyOf(name)
+      if (!want) return null
+      return characters.find(c => [c.id, c.name, ...(c.aliases ?? [])].some(n => keyOf(n) === want)) ?? null
+    }
+    // The picture an entry has: a character of that name (their 立绘), else a 界面图 of that name.
+    const pictureOf = r => {
+      const names = [r.sub, r.title, String(r.sub ?? '').split('/').pop(), String(r.title ?? '').split('/').pop()].filter(Boolean)
+      for (const name of names) {
+        const who = characterOf(name)
+        if (who?.sprite) return { src: pictureUrl('sprites', who.sprite), alt: who.name }
+      }
+      for (const name of names) {
+        const found = imageList.find(item => keyOf(item.name) === keyOf(name))
+        if (found) return { src: pictureUrl('images', found.file), alt: found.name }
+      }
+      return null
+    }
+    // A picture a name stands for: one of the card's own (立绘, then 界面图), else the name as it was written.
+    const srcOfName = raw => {
+      const who = characterOf(raw)
+      if (who?.sprite) return pictureUrl('sprites', who.sprite)
+      const found = imageList.find(item => keyOf(item.name) === keyOf(raw))
+      return found ? pictureUrl('images', found.file) : raw
+    }
+    // A line that is a picture on its own (markdown, or an <img>) is drawn as one; the rest stays text.
+    const IMAGE_LINE = /^(?:!\[[^\]]*\]\(\s*([^)\s]+)\s*\)|<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>)$/i
+    const textBlocks = text => {
+      const out = []
+      let buffer = []
+      const flush = () => {
+        if (buffer.length) out.push(node('pre', { class: 'term-text', text: buffer.join('\n') }))
+        buffer = []
+      }
+      for (const line of String(text).split('\n')) {
+        const found = IMAGE_LINE.exec(line.trim())
+        if (!found) { buffer.push(line); continue }
+        flush()
+        out.push(node('img', { class: 'term-pic', src: srcOfName(found[1] ?? found[2]), alt: '', loading: 'lazy' }))
+      }
+      flush()
+      return out
+    }
+
     const pages = []
     if (quick.length || byPage.has('overview')) pages.push({ key: 'overview', label: t`总览` })
     for (const p of PAGES) {
@@ -132,6 +184,7 @@ export function initReader({ el, api }) {
       if (byPage.has(p.key)) pages.push({ key: p.key, label: p.label })
     }
     if (byPage.has('other')) pages.push({ key: 'other', label: t`其他` })
+    if (characters.some(c => c.sprite) || imageList.length) pages.push({ key: 'pictures', label: t`图片` })
     if (stateRows.length || chatVarRows.length) pages.push({ key: 'vars', label: t`变量` })
 
     const list = node('div', { class: 'term-list' })
@@ -142,11 +195,35 @@ export function initReader({ el, api }) {
     let mode = pages[0]?.key ?? 'vars'
     let query = ''
 
-    const showEntry = r => detail.replaceChildren(
-      node('h3', { text: r.sub || r.title }),
-      node('p', { class: 'hint', text: `${r.section}${r.constant ? t` · 常驻` : ''}${r.enabled ? '' : t` · 已停用`}` }),
-      node('pre', { class: 'term-text', text: r.text }),
-    )
+    const showEntry = r => {
+      const picture = pictureOf(r)
+      detail.replaceChildren(...[
+        node('h3', { text: r.sub || r.title }),
+        node('p', { class: 'hint', text: `${r.section}${r.constant ? t` · 常驻` : ''}${r.enabled ? '' : t` · 已停用`}` }),
+        picture ? node('img', { class: 'term-pic', src: picture.src, alt: picture.alt, loading: 'lazy' }) : null,
+        ...textBlocks(r.text),
+      ].filter(Boolean))
+    }
+
+    // 图片: who has a 立绘, then the card's 界面图. One opens at its own size, as the cards' own terminals show them.
+    const showPictures = (items, kind) => items.length ? node('div', { class: 'term-gallery' }, items.map(item => node('button', {
+      class: 'term-thumb', type: 'button',
+      onclick: () => detail.replaceChildren(
+        node('h3', { text: item.name }),
+        node('img', { class: 'term-pic', src: pictureUrl(kind, item.file), alt: item.name }),
+      ),
+    }, [
+      node('img', { src: pictureUrl(kind, item.file), alt: '', loading: 'lazy' }),
+      node('span', { class: 'term-thumb-name', text: item.name }),
+    ]))) : null
+
+    const paintPictures = q => {
+      const hits = items => (q ? items.filter(item => keyOf(item.name).includes(q)) : items)
+      const people = hits(characters.filter(c => c.sprite).map(c => ({ name: c.name, file: c.sprite })))
+      const pictures = hits(imageList)
+      list.append(...[showPictures(people, 'sprites'), showPictures(pictures, 'images')].filter(Boolean))
+      if (!list.childElementCount) list.append(node('p', { class: 'hint', text: q ? t`没有匹配的图片。` : t`这张卡没有图片。` }))
+    }
 
     const sectionBlock = (section, hits) => node('details', { class: 'term-section', open: hits.length <= 8 }, [
       node('summary', { text: `${section}（${hits.length}）` }),
@@ -198,6 +275,7 @@ export function initReader({ el, api }) {
       list.replaceChildren()
       if (mode === 'overview') paintOverview(q)
       else if (mode === 'vars') paintVars(q)
+      else if (mode === 'pictures') paintPictures(q)
       else {
         for (const [section, items] of byPage.get(mode) ?? []) {
           const hits = q ? items.filter(r => r.title.toLowerCase().includes(q) || r.text.toLowerCase().includes(q)) : items

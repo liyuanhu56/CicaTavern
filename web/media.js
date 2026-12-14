@@ -181,6 +181,9 @@ const deviceSpeech = (() => {
   const native = window.AgentTavernAndroid
   const key = /(?:^|;\s*)cicatavern_bridge=(\w+)/.exec(document.cookie)?.[1]
   if (!native?.speak || !key || typeof speechSynthesis !== 'undefined') return null
+  // Why a reading may be silent (the engine has no voice pack, or none for Chinese): said once, where it reads.
+  let info = { ok: true, note: '' }
+  try { info = JSON.parse(native.ttsInfo?.(key) ?? '{}') } catch { /* an app from before it: say nothing */ }
   let seq = 0
   let current = null
   globalThis.addEventListener('cicatavern-tts', event => {
@@ -192,6 +195,8 @@ const deviceSpeech = (() => {
     else speaking.onerror?.({ error: 'device' })
   })
   return {
+    // Why a reading may be silent (no voice pack, or none for Chinese): '' when the phone can speak.
+    note: info.ok === false ? t`手机没有可用的语音，朗读会没有声音。` : (info.note || ''),
     // One voice: the phone's own. Its name is what a `browser:` reference matches, nothing more to choose from.
     getVoices: () => [{ name: '设备语音', lang: 'zh-CN', default: true }],
     addEventListener: () => {},
@@ -1360,6 +1365,11 @@ export function initMedia({ popMenu, api, el, toast, guard, getChat, getModels, 
         return this.stop()
       }
       const chunk = this.queue[i]
+      // A phone without a voice for this language says nothing: say why, once.
+      if (speech.note && !deviceNoteSaid) {
+        deviceNoteSaid = true
+        toast(speech.note, 8000)
+      }
       // Bracketed delivery tags are for voices that act on them; a browser would read them out.
       const utterance = new Utterance(chunk.text.replace(DELIVERY_TAG, ''))
       utterance.volume = voiceVolume()

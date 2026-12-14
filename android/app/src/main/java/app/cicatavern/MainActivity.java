@@ -74,6 +74,10 @@ public class MainActivity extends Activity {
     // 朗读: the WebView has no speechSynthesis, so a reading speaks with the phone's own voice (Bridge speak).
     private TextToSpeech tts;
     private boolean ttsOk;
+    // What the engine could set up: a language it does not have says nothing at all, so one that works is picked at start
+    // and `ttsNote` says why a reading may still be silent (the page shows it).
+    private String ttsLang = "";
+    private String ttsNote = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -86,7 +90,23 @@ public class MainActivity extends Activity {
             web.evaluateJavascript("window.dispatchEvent(new CustomEvent('cicatavern-apk', { detail: " + state + " }))", null)));
         newWebView();
         recordCrashes();
-        tts = new TextToSpeech(this, status -> ttsOk = status == TextToSpeech.SUCCESS);
+        tts = new TextToSpeech(this, status -> {
+            ttsOk = status == TextToSpeech.SUCCESS;
+            if (!ttsOk) {
+                ttsNote = "手机没有可用的系统语音引擎";
+                return;
+            }
+            // Chinese when the engine has it, else whatever the phone has: an unavailable language is silent.
+            for (Locale locale : new Locale[] { Locale.CHINA, Locale.TAIWAN, Locale.getDefault() }) {
+                if (tts.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE && tts.setLanguage(locale) >= TextToSpeech.LANG_AVAILABLE) {
+                    ttsLang = locale.toLanguageTag();
+                    ttsNote = "zh".equals(locale.getLanguage()) ? "" : "系统没装中文语音，用的是默认语音";
+                    return;
+                }
+            }
+            ttsOk = false;
+            ttsNote = "系统没有语音包：设置 → 文字转语音 里下载一个";
+        });
 
         // Show what went wrong last time instead of crashing again.
         String javaCrash = takeCrashFile();
@@ -566,11 +586,21 @@ public class MainActivity extends Activity {
             return allowed(key) && ttsOk;
         }
 
+        /** { ok, lang, note }: why a reading may be silent (web/media.js shows the note once). */
+        @JavascriptInterface
+        public String ttsInfo(String key) {
+            if (!allowed(key)) return "{\"ok\":false,\"lang\":\"\",\"note\":\"\"}";
+            return "{\"ok\":" + ttsOk + ",\"lang\":\"" + ttsLang + "\",\"note\":\"" + ttsNote.replace("\\", "").replace("\"", "'") + "\"}";
+        }
+
         @JavascriptInterface
         public void speak(String key, int id, String text, String lang, float rate) {
             if (!allowed(key) || tts == null || text == null) return;
             main.post(() -> {
-                tts.setLanguage(lang == null || lang.isEmpty() ? Locale.CHINA : Locale.forLanguageTag(lang));
+                // A card may ask for a language this engine lacks; speaking it would say nothing.
+                Locale want = lang == null || lang.isEmpty() ? Locale.forLanguageTag(ttsLang.isEmpty() ? "zh-CN" : ttsLang) : Locale.forLanguageTag(lang);
+                if (tts.isLanguageAvailable(want) < TextToSpeech.LANG_AVAILABLE) want = Locale.forLanguageTag(ttsLang.isEmpty() ? "zh-CN" : ttsLang);
+                tts.setLanguage(want);
                 tts.setSpeechRate(rate <= 0f ? 1f : rate);
                 tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                     @Override
