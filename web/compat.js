@@ -63,11 +63,14 @@ const LIBRARIES = [
   // Zod as Tavern Helper's frames have it, the global `z`: the whole module (a bundled script reads `z.z.object`, a
   // hand-written one `z.object`). There it is there before any of the frame's scripts, and a page's plain script
   // makes its schemas as it loads, before any module has run: so loaded at once (ZOD_NOW), the module only where that failed.
-  { name: 'zod', tags: [`<script>(${zodNow})(${JSON.stringify(ZOD)})</script>`, `<script type="module">import * as m from "${ZOD}"; window.z = window.z || m</script>`] },
+  // In a card's script frame too, whatever the code looks like: MVU's scripts read `z` and a bundle may take it without
+  // a `z.name(` to test for. It is a file beside the app, so having it there costs a cached read.
+  { name: 'zod', script: true, tags: [`<script>(${zodNow})(${JSON.stringify(ZOD)})</script>`, `<script type="module">import * as m from "${ZOD}"; window.z = window.z || m</script>`] },
   // The yaml package's browser build is a module: the global `YAML` set the same way as `z`.
-  { name: 'yaml', tags: [`<script type="module">import * as m from "${VENDOR}/yaml.esm.js"; window.YAML = m.default ?? m</script>`] },
+  { name: 'yaml', script: true, tags: [`<script type="module">import * as m from "${VENDOR}/yaml.esm.js"; window.YAML = m.default ?? m</script>`] },
   { name: 'fontawesome', tags: [`<link rel="stylesheet" href="${VENDOR}/fa.css">`] },
-  { name: 'tailwind', tags: ['<script src="https://cdn.tailwindcss.com"></script>'] },
+  // The one that is still a connection to somewhere: a JIT script there is no file of to keep (cdn).
+  { name: 'tailwind', cdn: true, tags: ['<script src="https://cdn.tailwindcss.com"></script>'] },
 ].map(lib => ({ ...lib, test: LIBRARY_TESTS[lib.name] }))
 
 // 隐私与网络 → 酒馆助手脚本库 (and, in the public builds, not before the notice).
@@ -92,9 +95,13 @@ const pullsPage = body => REMOTE_PAGE.test(body) || (FETCHES.test(body) && PAGE_
  */
 export function libraryTags(body, script = false, also = []) {
   const map = schemaRegistrarMap(body)
-  if (!librariesAllowed) return map
   const remote = pullsPage(String(body))
-  return map + LIBRARIES.filter(lib => lib.test.test(body) || (remote && lib.always) || (script && lib.script) || also.includes(lib.name)).flatMap(lib => lib.tags).join('')
+  // 隐私与网络 → 酒馆助手脚本库 is about what goes to a public CDN. The six that live in web/vendor are files of this
+  // app, fetched from its own server: turning the setting off must not take them away (墮天特区's MVU script found
+  // `z` undefined that way, its frame having nothing to load from).
+  return map + LIBRARIES
+    .filter(lib => (lib.cdn ? librariesAllowed : true) && (lib.test.test(body) || (remote && lib.always) || (script && lib.script) || also.includes(lib.name)))
+    .flatMap(lib => lib.tags).join('')
 }
 
 // MVU's schema registrar (StageDog's mvu_zod.js), where a card's program imports it from: here the server keeps the

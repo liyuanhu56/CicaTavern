@@ -50,9 +50,15 @@ test("a card's program that imports MVU's schema registrar gets one that does no
   const registrar = await import(imports[A])
   assert.equal(registrar.registerMvuSchema({}), undefined)
   assert.equal(libraryTags('<script>1</script>', true).includes('importmap'), false)
+  // 隐私与网络 → 酒馆助手脚本库 is about a public CDN. The libraries kept beside the app (web/vendor) are not a
+  // connection to anywhere, so turning it off must not take them away: a card's frame with nothing to load from is
+  // what made 墮天特区's MVU script fail on `z`.
   allowLibraries(false)
   try {
-    assert.equal(libraryTags(code, true), map[0])
+    const off = libraryTags(code, true)
+    assert.doesNotMatch(off, /cdn\.tailwindcss\.com/, 'a CDN library stays off')
+    assert.match(off, /\/vendor\/jquery\.min\.js/, 'the ones beside the app are still there')
+    assert.match(off, /\/vendor\/zod\.esm\.js/)
   } finally {
     allowLibraries(true)
   }
