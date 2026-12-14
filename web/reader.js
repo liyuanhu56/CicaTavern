@@ -131,6 +131,19 @@ export function initReader({ el, api }) {
     const characters = Array.isArray(assets?.characters) ? assets.characters : []
     const listed = list => (Array.isArray(list) ? list.filter(item => item && item.name && item.file) : [])
     const imageList = listed(assets?.images)
+    // Pictures written inside book entries (`![x](data:…)` / `![x](https://…)` / `<img src="…">`): cards like
+    // 墮天特区 keep their real pictures there, not in the asset index. The same picture in many entries shows once.
+    const entryPictures = []
+    {
+      const seen = new Set()
+      const re = /!\[[^\]]*\]\(\s*([^)\s]+)\s*\)|<img\b[^>]*\bsrc=["']([^"']+)["']/gi
+      for (const r of rows) for (const m of String(r.text ?? '').matchAll(re)) {
+        const raw = (m[1] ?? m[2] ?? '').trim()
+        if (!/^(data:image\/|https?:\/\/)/i.test(raw) || seen.has(raw)) continue
+        seen.add(raw)
+        entryPictures.push({ name: r.sub || r.title, src: raw })
+      }
+    }
     const pictureUrl = (kind, file) => (file ? `/api/${kind}/${encodeURIComponent(card.id)}/${encodeURIComponent(file)}` : '')
     const keyOf = name => String(name ?? '').trim().toLowerCase()
     const characterOf = name => {
@@ -184,7 +197,7 @@ export function initReader({ el, api }) {
       if (byPage.has(p.key)) pages.push({ key: p.key, label: p.label })
     }
     if (byPage.has('other')) pages.push({ key: 'other', label: t`其他` })
-    if (characters.some(c => c.sprite) || imageList.length) pages.push({ key: 'pictures', label: t`图片` })
+    if (characters.some(c => c.sprite) || imageList.length || entryPictures.length) pages.push({ key: 'pictures', label: t`图片` })
     if (stateRows.length || chatVarRows.length) pages.push({ key: 'vars', label: t`变量` })
 
     const list = node('div', { class: 'term-list' })
@@ -205,28 +218,31 @@ export function initReader({ el, api }) {
       ].filter(Boolean))
     }
 
-    // 图片: who has a 立绘, then the card's 界面图. One opens at its own size, as the cards' own terminals show them.
-    const showPictures = (items, kind) => items.length ? node('div', { class: 'term-gallery' }, items.map(item => node('button', {
+    const showPictures = (items, label) => items.length ? node('div', { class: 'term-group' }, [
+      node('div', { class: 'term-group-label', text: label }),
+      node('div', { class: 'term-gallery' }, items.map(item => node('button', {
       class: 'term-thumb', type: 'button',
       onclick: () => detail.replaceChildren(
         node('h3', { text: item.name }),
-        node('img', { class: 'term-pic', src: pictureUrl(kind, item.file), alt: item.name }),
+        node('img', { class: 'term-pic', src: item.src, alt: item.name }),
       ),
     }, [
-      node('img', { src: pictureUrl(kind, item.file), alt: '', loading: 'lazy' }),
+      node('img', { src: item.src, alt: '', loading: 'lazy' }),
       node('span', { class: 'term-thumb-name', text: item.name }),
-    ]))) : null
+    ])))
+    ]) : null
 
     const paintPictures = q => {
       const hits = items => (q ? items.filter(item => keyOf(item.name).includes(q)) : items)
-      const people = hits(characters.filter(c => c.sprite).map(c => ({ name: c.name, file: c.sprite })))
-      const pictures = hits(imageList)
-      list.append(...[showPictures(people, 'sprites'), showPictures(pictures, 'images')].filter(Boolean))
+      const people = hits(characters.filter(c => c.sprite).map(c => ({ name: c.name, src: pictureUrl('sprites', c.sprite) })))
+      const pictures = hits(imageList.map(item => ({ name: item.name, src: pictureUrl('images', item.file) })))
+      const fromBook = hits(entryPictures)
+      list.append(...[showPictures(people, t`立绘`), showPictures(pictures, t`界面图`), showPictures(fromBook, t`世界书里的图`)].filter(Boolean))
       if (!list.childElementCount) list.append(node('p', { class: 'hint', text: q ? t`没有匹配的图片。` : t`这张卡没有图片。` }))
     }
 
     const sectionBlock = (section, hits) => node('details', { class: 'term-section', open: hits.length <= 8 }, [
-      node('summary', { text: `${section}（${hits.length}）` }),
+      node('summary', { text: t`${section}（${hits.length}）` }),
       ...hits.map(r => node('button', {
         class: 'term-item', type: 'button',
         onclick: () => showEntry(r),
@@ -235,6 +251,7 @@ export function initReader({ el, api }) {
     ])
 
     const paintOverview = q => {
+      if (card.hasAvatar) list.append(node('div', { class: 'term-cover' }, node('img', { src: `/api/cards/${card.id}/avatar`, alt: card.name, loading: 'lazy' })))
       const fields = q ? quick.filter(r => r.path.toLowerCase().includes(q) || r.value.toLowerCase().includes(q)) : quick
       if (fields.length) {
         list.append(node('div', { class: 'term-stats' }, fields.map(r =>
@@ -256,7 +273,7 @@ export function initReader({ el, api }) {
         const hits = q ? rows2.filter(r => r.path.toLowerCase().includes(q) || r.value.toLowerCase().includes(q)) : rows2
         if (!hits.length) continue
         list.append(node('details', { class: 'term-section', open: title === t`MVU 状态` }, [
-          node('summary', { text: `${title}（${hits.length}）` }),
+          node('summary', { text: t`${title}（${hits.length}）` }),
           ...hits.map(r => node('button', {
             class: 'term-item', type: 'button',
             onclick: () => detail.replaceChildren(

@@ -10,7 +10,7 @@ export function connectionList(el, { updates }) {
   return el('ul', { class: 'privacy-list' }, [
     el('li', { text: t`模型、画图和朗读：只连你自己添加的服务，内容只发给你填的那家。` }),
     updates ? el('li', { text: t`检查更新：每天最多一次，问 GitHub 或国内镜像 cnb.cool，只发版本号。` }) : null,
-    el('li', { text: t`酒馆助手脚本库：有些卡片界面要从 jsDelivr 等公共 CDN 加载组件。` }),
+    el('li', { text: t`酒馆助手脚本库：常用组件已随应用内置，个别卡片界面要从 tailwindcss.com 等公共 CDN 加载样式。` }),
     el('li', { text: t`创意工坊：打开并同意后才连。登录、评论、投稿会连工坊的服务器。` }),
     el('li', { text: t`卡片里的网页内容可能从作者写的网址加载图片或字体。` }),
     el('li', { text: t`不收集使用数据，数据只存在你的设备上。` }),

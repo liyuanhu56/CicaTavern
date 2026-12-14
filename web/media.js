@@ -198,7 +198,7 @@ const deviceSpeech = (() => {
     // Why a reading may be silent (no voice pack, or none for Chinese): '' when the phone can speak.
     note: info.ok === false ? t`手机没有可用的语音，朗读会没有声音。` : (info.note || ''),
     // One voice: the phone's own. Its name is what a `browser:` reference matches, nothing more to choose from.
-    getVoices: () => [{ name: '设备语音', lang: 'zh-CN', default: true }],
+    getVoices: () => [{ name: t`设备语音`, lang: 'zh-CN', default: true }],
     addEventListener: () => {},
     speak(utterance) {
       const id = ++seq
@@ -217,6 +217,8 @@ const Utterance = globalThis.SpeechSynthesisUtterance ?? class {
   constructor(text) { this.text = text; this.lang = 'zh-CN'; this.rate = 1; this.volume = 1; this.voice = null }
 }
 speech?.getVoices()
+// A device that cannot speak this language says why, once, not for every block.
+let deviceNoteSaid = false
 
 // Voice sources on the server (server/voice/): a card names a voice as `<source>:<id>`.
 const VOICE_SOURCES = ['openai', 'fish', 'minimax', 'moss', 'qwen', 'gemini']
