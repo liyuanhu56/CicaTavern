@@ -2413,12 +2413,7 @@ function openCardMenu(card, anchor) {
     { label: t`做成视觉小说`, hint: t`开一个新对话进入视觉小说模式：选画图方式，再备齐角色名册、立绘和表情`, onClick: guard(() => makeVisualNovel(card.id)) },
     { label: t`卡片界面权限…`, hint: t`卡片界面自己发送、调用模型、经 CicaTavern 联网：问过一次之后照你的选择来，在这里改`, onClick: () => cardPermissions.open(card) },
     { label: t`终端资料阅读器…`, hint: t`读这张卡自带的世界书（按分区）和当前对话的变量，可搜索；不跑卡里的代码`, onClick: () => reader.open(card, ui.chat) },
-    { label: t`重建语义索引…`, hint: t`世界书 RAG：把这张卡的世界书向量重算一遍；开着 RAG 时每轮按它召回最相关的条目`, onClick: async () => {
-      const state = await api(`/api/cards/${card.id}/rag`)
-      if (!state.modelReady) return toast(t`本地没有 RAG 模型（models/rag/），建不了索引`, 8000)
-      await api(`/api/cards/${card.id}/rag`, { method: 'POST' })
-      toast(state.ready ? t`开始重建（原来 ${state.entries} 条），完成时自动生效` : t`开始建索引，大卡要几分钟，完成时自动生效`, 8000)
-    } },
+    { label: t`重建语义索引…`, hint: t`世界书 RAG：把这张卡的世界书向量重算一遍；开着 RAG 时每轮按它召回最相关的条目`, onClick: () => rebuildRag(card) },
     // Held by the workshop (深渊区 not open, 成人内容 off): said, nothing to switch till it opens.
     card.workshopHeld && !card.scriptsOff
       ? { label: card.workshopHeld === 'abyss' ? t`脚本先关着：深渊区已关闭` : card.workshopHeld === 'adult' ? t`脚本先关着：成人内容已关闭` : t`脚本先关着：工坊的记录没读到`, hint: card.workshopHeld === 'abyss' ? t`这张卡来自深渊区。在工坊的「源」里开启深渊区后，脚本照常运行` : card.workshopHeld === 'adult' ? t`这张卡是成人内容。在工坊的设置里打开成人内容后，脚本照常运行` : t`刷新页面再试`, onClick: () => workshopUi.open() }
@@ -4577,6 +4572,12 @@ function followServerTurn(view) {
 const changes = { cards: false, chats: false, chat: false, timer: 0 }
 
 function noteChange(change) {
+  // RAG 索引建好了或过里程碑（每 100 条）说一声；开着进度窗的那页自己轮询，不看这个。
+  if (change.kind === 'rag') {
+    if (change.building === false) toast(change.ready === false ? t`语义索引建好了（没有要索引的条目）` : t`语义索引建好了：${change.entries ?? change.at ?? 0} 条`)
+    else if (change.total > 100 && change.at > 0 && change.at % 100 === 0) toast(t`语义索引 ${change.at}/${change.total}`)
+    return
+  }
   // 直连对话's tools: something waits for a yes, or no longer does.
   if (change.kind === 'tools') {
     if (change.id === ui.chat?.id) toolsUi?.then(tools => tools.load()).catch(() => {})
@@ -6983,6 +6984,7 @@ function renderMemory() {
   $('memory-model').replaceChildren(...memoryModelOptions(ui.settings?.memory?.tidy?.model ?? view.settings?.tidy?.model ?? 'helper'))
   $('memory-model').disabled = !on
   $('memory-export').disabled = !view.entries.length
+  $('memory-file').disabled = !view.entries.length
   const kinds = MEMORY_KINDS()
   const groups = Object.keys(kinds).map(kind => {
     const entries = view.entries.filter(entry => entry.kind === kind)
@@ -9949,8 +9951,41 @@ const cardEditUi = initCardEdit({
 // 检查这张卡 (the card list's ⋯, 修改角色卡): what is wrong with a card and what could be better, fixed one by one.
 // Loaded when asked for: a page already open from before an update goes on working without this file.
 let cardCheckUi = null
-const openCardCheck = guard(async id => {
-  const { initCardCheck } = await import('/card-check.js')
+/** 重建语义索引 with a progress meter (200/707 式): poll while the build runs; 关掉就后台跑，里程碑另有提示。 */
+const rebuildRag = guard(async card => {
+  const state = await api(`/api/cards/${card.id}/rag`)
+  if (!state.modelReady) return toast(t`本地没有 RAG 模型（models/rag/），建不了索引`, 8000)
+  await api(`/api/cards/${card.id}/rag`, { method: 'POST' })
+  const bar = el('progress', { max: Math.max(1, state.total || 1), value: 0 })
+  const line = el('p', { class: 'hint', text: state.ready ? t`重建中（原来 ${state.entries} 条）` : t`建索引中…` })
+  const dialog = el('dialog', { class: 'dialog', 'aria-label': t`语义索引` }, [
+    el('h3', { text: t`正在建语义索引` }),
+    el('p', { class: 'hint', text: card.name }),
+    bar,
+    line,
+    el('button', { type: 'button', class: 'btn', text: t`后台运行，关闭`, onclick: () => dialog.close() }),
+  ])
+  document.body.append(dialog)
+  dialog.showModal()
+  while (dialog.open) {
+    const now = await api(`/api/cards/${card.id}/rag`).catch(() => null)
+    if (!now) break
+    if (!now.building) {
+      bar.max = 1
+      bar.value = 1
+      line.textContent = now.ready ? t`建好了：${now.entries} 条，召回即刻生效` : t`没有要索引的条目`
+      setTimeout(() => dialog.close(), 1200)
+      break
+    }
+    bar.max = Math.max(1, now.total)
+    bar.value = now.at
+    line.textContent = `${now.at}/${now.total}`
+    await new Promise(resolve => setTimeout(resolve, 2000))
+  }
+  dialog.remove()
+})
+
+const openCardCheck = guard(async id => {  const { initCardCheck } = await import('/card-check.js')
   cardCheckUi = cardCheckUi ?? initCardCheck({
     api, el, toast, guard,
     getChat: () => ui.chat,
@@ -10727,6 +10762,7 @@ function bind() {
     settingsMenu.show('memory')
   }))
   $('memory-export').addEventListener('click', exportMemory)
+  $('memory-file').addEventListener('click', () => { if (ui.chat) window.open(`/api/chats/${ui.chat.id}/memory/file`, '_blank', 'noopener') })
   $('recap-drop').addEventListener('click', dropRecap)
   for (const side of PANES) {
     $(`toggle-${side}`).addEventListener('click', () => togglePane(side))

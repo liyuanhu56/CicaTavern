@@ -13,7 +13,7 @@ import path from 'node:path'
 import YAML from 'yaml'
 import { fileURLToPath } from 'node:url'
 import { backfillEntryPositions, cardSummary, keptScriptSwitch, cleanGroup, directCard, exportCard, greetingsOf, importOwnCard, normalizeCard, orderCards, organizeCard, parseCardFile, previousVersion, rawOfPicture, rulebookOf, sillyTavernCard, unwrapWorkspace, writeCardPng } from './cards.mjs'
-import { memoryWorldFile } from './memory.mjs'
+import { memoryWorldFile, memoryFileText } from './memory.mjs'
 import { chatRegexes, notePluginWrite, onPluginWriters, useWorkshopPlugins, useWorkshopRegex, workshopWriter, chatSummary, chatView as viewOfChat, childrenOf, createChat, deleteMessage, selectNode, activePath, rebuildPrompt, restoreFolded, rollbackTo, hideRound, memoryView, saveMemory, editCompaction, dropCompaction, exportStory, importStory, importSillyTavern, exportSillyTavern, forkChat, mountChange, switchOpening, booksForCard, playerOf, chatPicks, newChatPicks, switchPicks } from './chats.mjs'
 import { onSchemaProblem } from './schema.mjs'
 import { cardScriptsFor, onCardScriptProblem } from './card-scripts.mjs'
@@ -4311,6 +4311,16 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       await rag.forget(id)
       rag.ensure(id, books).catch(() => {})
       return sendJson(res, 200, { ...rag.status(id) })
+    }
+
+    // 记忆文件 (本地文档): the 记忆簿's snapshots as one readable txt, a section per snapshot.
+    // Generated from the chat file, so it is always current; the page offers it in the 记忆簿 window.
+    const memoryFile = /^\/api\/chats\/([\w-]+)\/memory\/file$/.exec(url.pathname)
+    if (req.method === 'GET' && memoryFile) {
+      const chat = await store.getChat(memoryFile[1])
+      const text = memoryFileText(chat, activePath(chat))
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`${String(chat.title ?? '').trim() || '记忆簿'}.txt`)}` })
+      return res.end(text)
     }
 
     // Slow media calls: closing the request (stop, page left) cancels the upstream work.

@@ -403,3 +403,28 @@ export function memoryWorldFile(entries, name) {
     ),
   }
 }
+
+// 记忆文件 (本地文档, RPClient 的 MemoryFileStore 式): the snapshots on the chat's path as one
+// readable txt, a `## …` section per snapshot with the entries as 【类别｜标题】 lines. Generated
+// from the chat's own history, so it is always the book as it stands — nothing extra kept, and
+// the same rollback that takes the book back takes the file back.
+const BY_LABELS = { compaction: '压缩时', tidy: '边玩边整理', edit: '手动', import: '导入的存档' }
+
+/** The memory book as a local-document txt; `path` the active path (chats.mjs activePath). */
+export function memoryFileText(chat, path) {
+  const sections = []
+  let last = ''
+  for (const node of path) {
+    for (const snapshot of [node.memory, node.compaction?.memory]) {
+      if (!snapshot?.entries?.length) continue
+      const body = snapshot.entries.map(entry => `【${KIND_LABELS[entry.kind] ?? entry.kind}｜${entry.title}】${entry.text}`).join('\n')
+      if (body === last) continue
+      last = body
+      const time = String(snapshot.at ?? '').slice(0, 16).replace('T', ' ')
+      const by = BY_LABELS[snapshot.by] ?? snapshot.by ?? ''
+      sections.push(`## ${time}${by ? ` · ${by}` : ''} · 覆盖至第 ${snapshot.turns ?? 0} 轮\n${body}`)
+    }
+  }
+  const title = String(chat.title ?? '').trim() || '记忆簿'
+  return `# ${title} · 记忆簿\n\n${sections.join('\n\n')}\n`
+}

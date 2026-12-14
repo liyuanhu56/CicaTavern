@@ -262,7 +262,7 @@ export function createRag(store, { tellPages = () => {} } = {}) {
       if (known.size === wanted.length && wanted.every(w => known.get(w.ref) === w.hash)) return
     }
     running.set(cardId, { at: 0, total: wanted.length })
-    tellPages({ kind: 'rag', id: cardId })
+    tellPages({ kind: 'rag', id: cardId, building: true, at: 0, total: wanted.length })
     try {
       const old = new Map((saved?.parts ?? []).map(part => [part.ref, part]))
       const parts = []
@@ -275,7 +275,7 @@ export function createRag(store, { tellPages = () => {} } = {}) {
         const state = running.get(cardId)
         if (state) {
           state.at += 1
-          if (state.at % 20 === 0 || state.at === wanted.length) tellPages({ kind: 'rag', id: cardId })
+          if (state.at % 20 === 0 || state.at === wanted.length) tellPages({ kind: 'rag', id: cardId, building: true, at: state.at, total: wanted.length })
         }
       }
       await mkdir(dir, { recursive: true })
@@ -286,7 +286,8 @@ export function createRag(store, { tellPages = () => {} } = {}) {
       if (cache?.cardId === cardId) cache = { cardId, file }
     } finally {
       running.delete(cardId)
-      tellPages({ kind: 'rag', id: cardId })
+      const done = await stats(cardId)
+      tellPages({ kind: 'rag', id: cardId, building: false, at: done.entries, total: done.entries, ready: done.ready })
     }
   }
 
