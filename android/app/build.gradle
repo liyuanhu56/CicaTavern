@@ -95,6 +95,9 @@ android {
     // The assets hold node_modules; AAPT's default ignore list would drop some of their files.
     androidResources {
         ignoreAssetsPattern '!.svn:!.git:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        // 330MB 的 RAG 模型不压缩：compressReleaseAssets 压它把 2GB 堆吃爆过（CI Java heap space），
+        // 压缩也几乎省不出体积（int8 权重压不动），装机时 NodeRuntime 反正是整文件读出。
+        noCompress += ['onnx']
     }
 }
 
