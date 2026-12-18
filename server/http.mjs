@@ -593,7 +593,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
   // 直连对话's tools (files): what waits for the player's yes is told to the open pages.
   const tools = createTools(store, { features, onPending: id => tellPages({ kind: 'tools', id }), guard: toolGuard })
   // 世界书 RAG 语义检索 (server/rag.mjs): built per card in the background, its progress told to the pages.
-  const rag = createRag(store, { tellPages })
+  const rag = createRag(store, { tellPages, onFailed: error => diagnostics.recordNow({ source: 'process', what: error.what, message: error.message, stack: error.stack }) })
   const engine = createEngine(store, isolation, ledger, { subscription, rulebooks, app: { version: VERSION, platform }, tools, rag })
   // 多端同步 (server/sync/, plans/36): its own port when this device lets others connect; started with the server.
   const sync = createSync(store, {
@@ -4309,7 +4309,7 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       const card = await store.getCard(id)
       const books = await booksForCard(store, card, await store.getSettings(), null)
       await rag.forget(id)
-      rag.ensure(id, books).catch(() => {})
+      rag.ensure(id, books, { manual: true }).catch(() => {})
       return sendJson(res, 200, { ...rag.status(id) })
     }
 

@@ -45,6 +45,8 @@ const QUERY_CHARS = 512
 const RECENT_LINES = 3
 // How long the ONNX session stays loaded after the last use before it is freed.
 const SESSION_IDLE_MS = 5 * 60 * 1000
+// ONNX 会话初始化的上限：正常 1 秒内，卡死的设备走到这里就算失败（看门狗）。
+const LOAD_TIMEOUT_MS = 90 * 1000
 // A file with another version or model is stale and rebuilds. v3: the model changed to bge-small-zh.
 const INDEX_VERSION = 3
 
@@ -181,13 +183,17 @@ const exists = p => { try { accessSync(p); return true } catch { return false } 
 
 // ---------------------------------------------------------------- the service
 
-export function createRag(store, { tellPages = () => {} } = {}) {
+export function createRag(store, { tellPages = () => {}, onFailed = null } = {}) {
   const dir = path.join(store.dirs.root, 'rag')
   const fileOf = cardId => path.join(dir, `${cardId}.json`)
   // One index in memory (the last card asked about): a chat asks every turn, the file is a few megabytes.
   let cache = null
   // Cards with a build running: cardId → { at, total }.
   const running = new Map()
+  // 卡建索引最近一次失败：cardId → { message, at }。失败后短时间内不再自动重建
+  // （手机上 ONNX 初始化若挂死，反复自动重试只会耗电；玩家手动点重建不受限制）。
+  const failed = new Map()
+  const RETRY_AFTER_MS = 5 * 60_000
   // The inference session, loaded on demand, freed after a few minutes of quiet.
   let ort = null
   let session = null
@@ -206,14 +212,21 @@ export function createRag(store, { tellPages = () => {} } = {}) {
   async function loadSession() {
     if (session) { clearTimeout(sessionTimer); sessionTimer = setTimeout(dropSession, SESSION_IDLE_MS); return }
     if (modelMissing()) throw httpError404()
+    // ONNX 初始化在个别设备（nodejs-mobile）上可能挂死不报错：玩家看到的就是进度窗停在
+    // 「加载模型中…」点哪都没反应。给它一个上限，超时按失败处理，真实原因进错误日志，
+    // 别让进度窗无限转圈。
     ort = ort ?? require('onnxruntime-web')
-    ort.env.wasm.numThreads = 1
-    ort.env.wasm.proxy = false
-    // require.resolve lands on a file inside dist/: the wasm loader lives beside it.
-    // ORT joins this prefix by plain string concatenation, so it must end with the separator.
-    ort.env.wasm.wasmPaths = path.dirname(require.resolve('onnxruntime-web')) + path.sep
-    const data = await readFile(path.join(modelDir, `${MODEL_ID}.onnx`))
-    session = await ort.InferenceSession.create(data, { executionProviders: ['wasm'] })
+    const created = (async () => {
+      ort.env.wasm.numThreads = 1
+      ort.env.wasm.proxy = false
+      // require.resolve lands on a file inside dist/: the wasm loader lives beside it.
+      // ORT joins this prefix by plain string concatenation, so it must end with the separator.
+      ort.env.wasm.wasmPaths = path.dirname(require.resolve('onnxruntime-web')) + path.sep
+      const data = await readFile(path.join(modelDir, `${MODEL_ID}.onnx`))
+      return ort.InferenceSession.create(data, { executionProviders: ['wasm'] })
+    })()
+    const watchdog = new Promise((_, reject) => setTimeout(() => reject(new Error(msg`ONNX 会话初始化超过 ${Math.round(LOAD_TIMEOUT_MS / 1000)} 秒未完成（设备上推理初始化挂住了）`)), LOAD_TIMEOUT_MS))
+    session = await Promise.race([created, watchdog])
     const vocab = (await readFile(path.join(modelDir, 'vocab.txt'), 'utf8')).split('\n').map(line => line.replace(/\r$/, '')).filter(Boolean)
     tokenizer = makeTokenizer(vocab)
     clearTimeout(sessionTimer)
@@ -257,8 +270,12 @@ export function createRag(store, { tellPages = () => {} } = {}) {
   }
 
   /** Build or refresh the card's index in the background. Resolves when the build ends (or never starts). */
-  async function ensure(cardId, books) {
+  async function ensure(cardId, books, { manual = false } = {}) {
     if (running.has(cardId) || modelMissing()) return
+    // 刚失败过又没到重试时间就不自动再来：手机上初始化挂死时，对话每轮都触发 ensure，
+    // 失败→重建→失败只会白耗电；玩家手动点「重建语义索引」随时放行。
+    const lastFail = failed.get(cardId)
+    if (!manual && lastFail && Date.now() - lastFail.at < RETRY_AFTER_MS) return
     const wanted = indexable(books)
     let saved = null
     try { saved = JSON.parse(await readFile(fileOf(cardId), 'utf8')) } catch { saved = null }
@@ -295,10 +312,16 @@ export function createRag(store, { tellPages = () => {} } = {}) {
       await writeFile(tmp, JSON.stringify(file))
       await rename(tmp, fileOf(cardId))
       if (cache?.cardId === cardId) cache = { cardId, file }
+      failed.delete(cardId)
+    } catch (error) {
+      // 失败要看得见：真实原因进错误日志（stack 截短），status 带给进度窗，并记入退避表。
+      failed.set(cardId, { message: String(error?.message ?? error), at: Date.now() })
+      onFailed?.({ what: msg`语义索引（${cardId}）`, message: String(error?.message ?? error), stack: error?.stack })
+      throw error
     } finally {
       running.delete(cardId)
       const done = await stats(cardId)
-      tellPages({ kind: 'rag', id: cardId, building: false, at: done.entries, total: done.entries, ready: done.ready })
+      tellPages({ kind: 'rag', id: cardId, building: false, at: done.entries, total: done.entries, ready: done.ready, error: failed.get(cardId)?.message ?? null })
     }
   }
 
@@ -337,7 +360,8 @@ export function createRag(store, { tellPages = () => {} } = {}) {
 
   function status(cardId) {
     const run = running.get(cardId)
-    return { building: Boolean(run), at: run?.at ?? 0, total: run?.total ?? 0, phase: run?.phase ?? null, modelReady: !modelMissing() }
+    const fail = failed.get(cardId)
+    return { building: Boolean(run), at: run?.at ?? 0, total: run?.total ?? 0, phase: run?.phase ?? null, modelReady: !modelMissing(), error: run ? null : fail?.message ?? null, failedAt: run ? null : fail?.at ?? null }
   }
 
   async function stats(cardId) {
@@ -349,6 +373,7 @@ export function createRag(store, { tellPages = () => {} } = {}) {
 
   async function forget(cardId) {
     running.delete(cardId)
+    failed.delete(cardId)
     if (cache?.cardId === cardId) cache = null
     await rm(fileOf(cardId), { force: true })
   }

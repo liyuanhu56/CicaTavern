@@ -9973,8 +9973,11 @@ const rebuildRag = guard(async card => {
     if (!now.building) {
       bar.max = 1
       bar.value = 1
-      line.textContent = now.ready ? t`建好了：${now.entries} 条，召回即刻生效` : t`没有要索引的条目`
-      setTimeout(() => dialog.close(), 1200)
+      if (now.error) { line.textContent = now.error; bar.value = 0 } // 建索引失败了：原因留在窗里，玩家看完再关
+      else {
+        line.textContent = now.ready ? t`建好了：${now.entries} 条，召回即刻生效` : t`没有要索引的条目`
+        setTimeout(() => dialog.close(), 1200)
+      }
       break
     }
     bar.max = Math.max(1, now.total)

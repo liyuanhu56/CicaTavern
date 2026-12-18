@@ -1666,6 +1666,8 @@ export default {
   "「{0}」原来的东西还在这台设备上：要挪过来得先确认": "What “{0}” was published from is still on this device: moving it here needs confirming first",
   "「{0}」已经发布过「{1}」：先接上它的发布记录再发新版本，或者换个条目名": "“{0}” was already published as “{1}”: link to its publishing record first and publish a new version, or choose another item name",
   "本地没有 RAG 模型（models/rag/）：先跑 node scripts/stage-models.mjs": "no local RAG model (models/rag/): run node scripts/stage-models.mjs first",
+  "ONNX 会话初始化超过 {0} 秒未完成（设备上推理初始化挂住了）": "the ONNX session did not finish initializing within {0} s (inference init is stuck on this device)",
+  "语义索引（{0}）": "semantic index ({0})",
 }
 
 // Whole messages from the modules bin/launch.mjs loads on its own (store.mjs,
