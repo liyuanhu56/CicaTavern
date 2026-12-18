@@ -201,7 +201,12 @@ export function editBookInfo(book, change = {}) {
 
 /** Entry text with any EJS removed (used when a template cannot be rendered). */
 export function entryText(entry) {
-  return stripTemplates(splitDecorators(entry.content).body).trim()
+  let body = splitDecorators(entry.content).body
+  // MVU writes [InitVar] entries as <initvar>{…}</initvar> (as in an opening): the tag wraps
+  // the JSON/YAML, it is not part of it. Left in, YAML.parse fails on "<initvar>" and the
+  // card starts with empty state. The greeting's own block is parsed this way already (chats.mjs).
+  if (entry.initvar) body = body.replace(/<\s*initvar\s*>/gi, '').replace(/<\s*\/\s*initvar\s*>/gi, '')
+  return stripTemplates(body).trim()
 }
 
 /**

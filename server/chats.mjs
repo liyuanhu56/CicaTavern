@@ -364,7 +364,13 @@ export async function createChat(store, cardId, greetingIndex = 0, { plotId = ''
 }
 
 /** [InitVar]-style entries with their EJS run once, as ST-Prompt-Template renders @@initial_variables before reading it. */
-const initvarText = names => entry => renderTemplate(entry.content, { names }).text ?? entryText(entry)
+const initvarText = names => entry => {
+  // The rendered text first (EJS with the card's names in), entryText's fallback strips the
+  // <initvar> wrapper (worldbook.mjs): MVU writes [InitVar] entries with the tag, not part of the JSON.
+  const rendered = renderTemplate(entry.content, { names }).text
+  if (rendered !== undefined) return rendered.replace(/<\s*\/?\s*initvar\s*>/gi, '').trim()
+  return entryText(entry)
+}
 
 /**
  * 中途挂上的世界书: the starting variables ([InitVar]) of each book the chat has none of yet (one mounted as a global
