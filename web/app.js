@@ -8532,7 +8532,7 @@ const openSettings = guard(async () => {
   if (!ui.models.length) await loadModels()
   const form = $('settings-form')
   $('settings-model').replaceChildren(...modelOptions(ui.defaultModel))
-  for (const key of ['model', 'thinking', 'effort', 'language', 'scanDepth', 'reinjectAfter', 'stateRefreshEvery', 'dynamicStrip', 'worldRecursion', 'replyLength', 'listen', 'ragRecall']) {
+  for (const key of ['model', 'thinking', 'effort', 'language', 'scanDepth', 'reinjectAfter', 'stateRefreshEvery', 'dynamicStrip', 'worldRecursion', 'replyLength', 'listen', 'ragRecall', 'ragScope']) {
     form[key].value = ui.settings[key] ?? (key === 'listen' ? 'local' : '')
   }
   form.ragOn.checked = ui.settings.ragOn === true
@@ -8974,7 +8974,7 @@ function layOutSettings({ form, card, providers, presets }) {
     },
     {
       id: 'scan', title: t`扫描与状态`, look: 'shared', tag: t`所有对话`, pane: settingsPages.scan,
-      summary: () => t`扫描最近 ${value('scanDepth')} 条 · 隔 ${value('reinjectAfter')} 轮再注入 · 每 ${value('stateRefreshEvery')} 轮重发状态 · ${STRIP[value('dynamicStrip')] ?? ''}` + ` · ${RECURSION[value('worldRecursion')] ?? ''}` + (form.ragOn.checked ? ` · ${t`RAG 召回 ${value('ragRecall')} 条`}` : ''),
+      summary: () => t`扫描最近 ${value('scanDepth')} 条 · 隔 ${value('reinjectAfter')} 轮再注入 · 每 ${value('stateRefreshEvery')} 轮重发状态 · ${STRIP[value('dynamicStrip')] ?? ''}` + ` · ${RECURSION[value('worldRecursion')] ?? ''}` + (form.ragOn.checked ? ` · ${t`RAG 召回 ${value('ragRecall')} 条`}` : '') + (form.ragOn.checked && form.ragScope.value === 'card' ? ` · ${t`只索引卡自带`}` : form.ragOn.checked && form.ragScope.value === 'all' ? ` · ${t`索引全部书`}` : ''),
     },
     {
       id: 'compaction', title: t`上下文压缩`, look: 'shared', tag: t`所有对话`, pane: settingsPages.compaction,
@@ -9158,6 +9158,7 @@ const saveSettings = guard(async () => {
         worldRecursion: form.worldRecursion.value,
         ragOn: form.ragOn.checked,
         ragRecall: Math.max(1, num('ragRecall')),
+        ragScope: form.ragScope.value,
         autoFillUpdate: form.autoFillUpdate.checked,
         autoFillChoices: form.autoFillChoices.checked,
         autoContinue: form.autoContinue.checked,
@@ -10013,6 +10014,12 @@ const ragWindow = guard(async (card, state, rebuilding = false) => {
     ragWindow(card, { ...state, error: null }, true)
   } })
   const viewBtn = el('button', { type: 'button', class: 'btn', text: t`查看索引内容`, onclick: () => viewRagEntries(card) })
+  const deleteBtn = el('button', { type: 'button', class: 'btn', text: t`删除索引`, onclick: async () => {
+    if (!confirm(t`删掉这张卡的语义索引？删了之后开着 RAG 时第一次对话会自动重建。`)) return
+    await api(`/api/cards/${card.id}/rag`, { method: 'DELETE' })
+    dialog.close()
+    toast(t`索引已删除`, 4000)
+  } })
   const dialog = el('dialog', { class: 'dialog', 'aria-label': t`语义索引` }, [
     el('h3', { text: t`语义索引` }),
     el('p', { class: 'hint', text: card.name }),
@@ -10020,6 +10027,7 @@ const ragWindow = guard(async (card, state, rebuilding = false) => {
     line,
     viewBtn,
     rebuildBtn,
+    deleteBtn,
     el('button', { type: 'button', class: 'btn', text: t`关闭`, onclick: () => dialog.close() }),
   ])
   document.body.append(dialog)

@@ -269,8 +269,12 @@ export const DEFAULT_SETTINGS = Object.freeze({
   worldRecursion: 'off',
   // 世界书 RAG 语义检索 (server/rag.mjs): on, the semantically nearest entries replace the keyword ones;
   // ragRecall is the per-turn entry budget. Off unless asked: the first index build takes minutes.
+  // ragScope: 哪些书进索引——'card' 只卡自带的，'mounted' 卡自带+挂载的（默认），'all' 连全局世界书也进。
+  // ragAllEntries: true 把常驻（蓝灯）条目也建进索引；召回命中它们时引擎会跳过（它们本来就在前缀里），不重复发。
   ragOn: false,
   ragRecall: 6,
+  ragScope: 'mounted',
+  ragAllEntries: false,
   compaction: null, // 自动压缩: { auto, percent, cap, windows } (context.mjs cleanCompaction); null = its defaults
   memory: null, // 长期记忆（Beta）: { enabled, tidy: { enabled, every, model }, budget } (memory.mjs cleanMemory); null = all off
   toolPrompts: null, // 内置功能的附加提示词: { memory, check, forge, helper } (context.mjs cleanToolPrompts); null = none
@@ -475,6 +479,8 @@ export function createStore(root = defaultDataRoot(), { subscription = true, lan
         next.ragOn = next.ragOn === true
         if (!(next.ragRecall >= 1)) next.ragRecall = 6
         else next.ragRecall = Math.min(20, Math.round(next.ragRecall))
+        if (!['card', 'mounted', 'all'].includes(next.ragScope)) next.ragScope = 'mounted'
+        next.ragAllEntries = next.ragAllEntries === true
         next.replyToTop = next.replyToTop !== false
         next.compaction = cleanCompaction(next.compaction)
         next.memory = cleanMemory(next.memory)

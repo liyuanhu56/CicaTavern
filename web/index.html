@@ -463,6 +463,11 @@
             </select>
           </label>
           <label>RAG 召回条数上限<input name="ragRecall" type="number" min="1" max="20"></label>
+          <label>RAG 索引范围<select name="ragScope">
+            <option value="card">只卡自带的世界书</option>
+            <option value="mounted">卡自带 + 挂载的世界书</option>
+            <option value="all">全部（含全局世界书）</option>
+          </select></label>
         </div>
         <label class="check-row"><input type="checkbox" name="ragOn"> 世界书 RAG 语义检索（本地 bge 模型，只发相关的条目）</label>
         <p class="hint">打开后，每轮发请求前先在本地算一遍：世界书里和最近对话最相关的几条（上限在这里设，不管蓝灯绿灯）替代关键词命中发出去，省 token。每张卡第一次用时先建向量索引（后台跑：几百条的卡几分钟，几千段的超大卡要更久，期间进度窗一直动），编辑过的条目自动重嵌，没改过的直接复用。需要本地模型（应用内置或 models/rag/），开启后每轮出字前多等一两秒。也可以在卡片菜单里「重建语义索引」手动建。</p>

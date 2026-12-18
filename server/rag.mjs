@@ -256,6 +256,25 @@ export function createRag(store, { tellPages = () => {}, onFailed = null } = {})
   }
 
   /** The entries worth embedding: enabled, with content, not the 常驻 ones (those are in the prefix anyway). */
+  /** 索引范围 (设置 → 扫描 → 索引范围)：'card' 只卡自带的，'mounted' 卡自带+挂载的（默认），'all' 连全局世界书也进。
+   * 卡自带的书 id 固定 card-<cardId>（chats.mjs booksForCard）；全局书按 settings.globalBookIds 认。 */
+  async function booksInScope(cardId, books) {
+    let scope = 'mounted'
+    let globalIds = []
+    try {
+      const settings = await store.getSettings()
+      scope = settings.ragScope ?? 'mounted'
+      globalIds = settings.globalBookIds ?? []
+    } catch { /* 旧数据: mounted */ }
+    if (scope === 'all') return books
+    const own = `card-${cardId}`
+    return books.filter(book => {
+      if (book.id === own) return true
+      if (scope === 'card') return false
+      return !globalIds.includes(book.id) // mounted: 挂载的进，全局的不进
+    })
+  }
+
   function indexable(books) {
     const out = []
     for (const book of books ?? []) {
@@ -276,7 +295,7 @@ export function createRag(store, { tellPages = () => {}, onFailed = null } = {})
     // 失败→重建→失败只会白耗电；玩家手动点「重建语义索引」随时放行。
     const lastFail = failed.get(cardId)
     if (!manual && lastFail && Date.now() - lastFail.at < RETRY_AFTER_MS) return
-    const wanted = indexable(books)
+    const wanted = indexable(await booksInScope(cardId, books))
     let saved = null
     try { saved = JSON.parse(await readFile(fileOf(cardId), 'utf8')) } catch { saved = null }
     if (saved?.v === INDEX_VERSION && saved.model === MODEL_ID) {
@@ -331,6 +350,7 @@ export function createRag(store, { tellPages = () => {}, onFailed = null } = {})
    */
   async function recall(cardId, books, input, recent, { topK = 6 } = {}) {
     if (running.has(cardId)) return null
+    books = await booksInScope(cardId, books)
     let file = cache?.cardId === cardId ? cache.file : null
     if (!file) {
       try { file = JSON.parse(await readFile(fileOf(cardId), 'utf8')) } catch { return null }
@@ -376,6 +396,7 @@ export function createRag(store, { tellPages = () => {}, onFailed = null } = {})
    * from the books the caller passes in, chunked the same way the build did and matched by hash; a part
    * whose text is gone from the books (entry deleted or edited since) shows without its text. */
   async function indexList(cardId, books) {
+    books = await booksInScope(cardId, books)
     let file = null
     try { file = JSON.parse(await readFile(fileOf(cardId), 'utf8')) } catch { return { ready: false, entries: [], builtAt: 0 } }
     const ready = file.v === INDEX_VERSION && file.model === MODEL_ID

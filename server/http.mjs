@@ -4320,6 +4320,13 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       rag.ensure(id, books, { manual: true }).catch(() => {})
       return sendJson(res, 200, { ...rag.status(id) })
     }
+    // 删除索引 (语义索引窗 → 删除索引)：删掉文件，开着 RAG 时下次对话自动重建（按当时的索引范围）。
+    if (req.method === 'DELETE' && ragStatus) {
+      const id = ragStatus[1]
+      await store.getCard(id)
+      await rag.forget(id)
+      return sendJson(res, 200, { ...rag.status(id) })
+    }
 
     // 记忆文件 (本地文档): the 记忆簿's snapshots as one readable txt, a section per snapshot.
     // Generated from the chat file, so it is always current; the page offers it in the 记忆簿 window.
