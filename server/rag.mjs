@@ -371,6 +371,24 @@ export function createRag(store, { tellPages = () => {}, onFailed = null } = {})
     } catch { return { ready: false, entries: 0, builtAt: 0 } }
   }
 
+  /** 索引里有什么 (卡片菜单 → 查看语义索引): one row per indexed entry, its text included so the player
+   * can see what a recall would send. The index file stores only hashes and vectors, so the text comes
+   * from the books the caller passes in, chunked the same way the build did and matched by hash; a part
+   * whose text is gone from the books (entry deleted or edited since) shows without its text. */
+  async function indexList(cardId, books) {
+    let file = null
+    try { file = JSON.parse(await readFile(fileOf(cardId), 'utf8')) } catch { return { ready: false, entries: [], builtAt: 0 } }
+    const ready = file.v === INDEX_VERSION && file.model === MODEL_ID
+    // textOf: chunk hash → the text, from the same chunking the build used.
+    const textOf = new Map()
+    for (const w of indexable(books)) for (const piece of chunks(w.text)) textOf.set(hashOf(piece), piece)
+    const rows = (file.parts ?? []).map(part => {
+      const texts = (part.chunks ?? []).map(chunk => textOf.get(chunk.h) ?? null).filter(text => text !== null)
+      return { ref: part.ref, book: part.book ?? '', hash: part.hash, chunks: (part.chunks ?? []).length, texts }
+    })
+    return { ready, entries: rows, builtAt: file.builtAt ?? 0 }
+  }
+
   async function forget(cardId) {
     running.delete(cardId)
     failed.delete(cardId)
@@ -378,5 +396,5 @@ export function createRag(store, { tellPages = () => {}, onFailed = null } = {})
     await rm(fileOf(cardId), { force: true })
   }
 
-  return { ensure, recall, status, stats, forget, MODEL_DIRS, MODEL_ID }
+  return { ensure, recall, status, stats, indexList, forget, MODEL_DIRS, MODEL_ID }
 }

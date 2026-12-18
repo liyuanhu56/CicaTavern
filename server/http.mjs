@@ -4304,6 +4304,14 @@ export function createApp({ dataRoot, proxy, onShutdown, idleExitMs = 0, edition
       await store.getCard(id)
       return sendJson(res, 200, { ...rag.status(id), ...await rag.stats(id) })
     }
+    // 查看语义索引 (卡片菜单): what got embedded, entry by entry, its text matched back by chunk hash.
+    const ragList = /^\/api\/cards\/([\w-]+)\/rag\/entries$/.exec(url.pathname)
+    if (req.method === 'GET' && ragList) {
+      const id = ragList[1]
+      const card = await store.getCard(id)
+      const books = await booksForCard(store, card, await store.getSettings(), null)
+      return sendJson(res, 200, await rag.indexList(id, books))
+    }
     if (req.method === 'POST' && ragStatus) {
       const id = ragStatus[1]
       const card = await store.getCard(id)

@@ -2413,7 +2413,7 @@ function openCardMenu(card, anchor) {
     { label: t`做成视觉小说`, hint: t`开一个新对话进入视觉小说模式：选画图方式，再备齐角色名册、立绘和表情`, onClick: guard(() => makeVisualNovel(card.id)) },
     { label: t`卡片界面权限…`, hint: t`卡片界面自己发送、调用模型、经 CicaTavern 联网：问过一次之后照你的选择来，在这里改`, onClick: () => cardPermissions.open(card) },
     { label: t`终端资料阅读器…`, hint: t`读这张卡自带的世界书（按分区）和当前对话的变量，可搜索；不跑卡里的代码`, onClick: () => reader.open(card, ui.chat) },
-    { label: t`重建语义索引…`, hint: t`世界书 RAG：把这张卡的世界书向量重算一遍；开着 RAG 时每轮按它召回最相关的条目`, onClick: () => rebuildRag(card) },
+    { label: t`语义索引…`, hint: t`世界书 RAG：看这张卡索引了哪些条目、每条送模型的是什么；也能在这里重算一遍。开着 RAG 时每轮按它召回最相关的条目`, onClick: () => ragUi.open(card) },
     // Held by the workshop (深渊区 not open, 成人内容 off): said, nothing to switch till it opens.
     card.workshopHeld && !card.scriptsOff
       ? { label: card.workshopHeld === 'abyss' ? t`脚本先关着：深渊区已关闭` : card.workshopHeld === 'adult' ? t`脚本先关着：成人内容已关闭` : t`脚本先关着：工坊的记录没读到`, hint: card.workshopHeld === 'abyss' ? t`这张卡来自深渊区。在工坊的「源」里开启深渊区后，脚本照常运行` : card.workshopHeld === 'adult' ? t`这张卡是成人内容。在工坊的设置里打开成人内容后，脚本照常运行` : t`刷新页面再试`, onClick: () => workshopUi.open() }
@@ -9951,22 +9951,81 @@ const cardEditUi = initCardEdit({
 // 检查这张卡 (the card list's ⋯, 修改角色卡): what is wrong with a card and what could be better, fixed one by one.
 // Loaded when asked for: a page already open from before an update goes on working without this file.
 let cardCheckUi = null
-/** 重建语义索引 with a progress meter (200/707 式): poll while the build runs; 关掉就后台跑，里程碑另有提示。 */
-const rebuildRag = guard(async card => {
-  const state = await api(`/api/cards/${card.id}/rag`)
-  if (!state.modelReady) return toast(t`本地没有 RAG 模型（models/rag/），建不了索引`, 8000)
-  await api(`/api/cards/${card.id}/rag`, { method: 'POST' })
-  const bar = el('progress', { max: Math.max(1, state.total || 1), value: 0 })
-  const line = el('p', { class: 'hint', text: state.building ? t`加载模型中…` : t`建索引中…` })
-  const dialog = el('dialog', { class: 'dialog', 'aria-label': t`语义索引` }, [
-    el('h3', { text: t`正在建语义索引` }),
-    el('p', { class: 'hint', text: card.name }),
-    bar,
-    line,
-    el('button', { type: 'button', class: 'btn', text: t`后台运行，关闭`, onclick: () => dialog.close() }),
+/** 查看索引内容 (语义索引窗 → 查看索引内容)：一条一行，书名+段数，点开看送模型的原文；可搜索。 */
+const viewRagEntries = guard(async card => {
+  const data = await api(`/api/cards/${card.id}/rag/entries`)
+  if (!data.ready) return toast(t`还没有索引：先重建一遍`, 6000)
+  const rows = data.entries ?? []
+  const search = el('input', { type: 'search', placeholder: t`搜书名或原文…`, class: 'ws-search' })
+  const list = el('div', { class: 'term-list' })
+  const render = () => {
+    const q = search.value.trim().toLowerCase()
+    list.replaceChildren()
+    const shown = q ? rows.filter(row => (row.book ?? '').toLowerCase().includes(q) || (row.texts ?? []).some(text => text.toLowerCase().includes(q))) : rows
+    for (const row of shown) {
+      const body = el('div', { class: 'hint', style: 'white-space:pre-wrap;max-height:12em;overflow:auto;display:none' }, [(row.texts ?? []).join('\n') || t`原文不在了：条目删了或改过，重建索引后恢复`])
+      list.append(el('div', { class: 'term-item', role: 'button', tabindex: '0' }, [
+        el('div', {}, [
+          el('strong', { text: row.book || row.ref }),
+          el('span', { class: 'hint', text: ` · ${(row.texts ?? []).join(' ').slice(0, 60)}…` }),
+        ]),
+        el('span', { class: 'hint', text: t`${row.chunks} 段` }),
+        body,
+      ]))
+      const item = list.lastChild
+      const toggle = () => { body.style.display = body.style.display === 'none' ? 'block' : 'none' }
+      item.onclick = toggle
+      item.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle() } }
+    }
+    if (!shown.length) list.append(el('p', { class: 'hint', text: t`没有匹配的条目` }))
+  }
+  search.oninput = render
+  const dialog = el('dialog', { class: 'dialog', 'aria-label': t`索引内容` }, [
+    el('h3', { text: t`索引内容 · ${data.entries.length} 条` }),
+    search,
+    list,
+    el('button', { type: 'button', class: 'btn', text: t`关闭`, onclick: () => dialog.close() }),
   ])
   document.body.append(dialog)
   dialog.showModal()
+  render()
+})
+
+/** 语义索引窗 (卡片菜单 → 语义索引…): 状态 + 查看索引内容 + 重建。 */
+const ragUi = {
+  open: guard(async card => {
+    const state = await api(`/api/cards/${card.id}/rag`)
+    if (!state.modelReady) return toast(t`本地没有 RAG 模型（models/rag/），建不了索引`, 8000)
+    ragWindow(card, state)
+  }),
+}
+
+/** 索引窗的公共骨架：进度条 + 状态行 + 两个按钮；重建时轮询，看完随时关。 */
+const ragWindow = guard(async (card, state, rebuilding = false) => {
+  const bar = el('progress', { max: Math.max(1, state.total || 1), value: rebuilding ? 0 : state.at ?? 0 })
+  const line = el('p', { class: 'hint', text: state.error
+    ? t`上次建索引失败：${state.error}`
+    : state.ready ? t`索引就绪：${state.entries} 条。开着 RAG 时每轮按它召回最相关的条目`
+    : rebuilding ? t`建索引中…` : t`还没有索引：开着 RAG 时第一次对话会自动建，也可以现在重建` })
+  const rebuildBtn = el('button', { type: 'button', class: 'btn', text: t`重建索引`, onclick: async () => {
+    await api(`/api/cards/${card.id}/rag`, { method: 'POST' })
+    dialog.close()
+    ragWindow(card, { ...state, error: null }, true)
+  } })
+  const viewBtn = el('button', { type: 'button', class: 'btn', text: t`查看索引内容`, onclick: () => viewRagEntries(card) })
+  const dialog = el('dialog', { class: 'dialog', 'aria-label': t`语义索引` }, [
+    el('h3', { text: t`语义索引` }),
+    el('p', { class: 'hint', text: card.name }),
+    bar,
+    line,
+    viewBtn,
+    rebuildBtn,
+    el('button', { type: 'button', class: 'btn', text: t`关闭`, onclick: () => dialog.close() }),
+  ])
+  document.body.append(dialog)
+  dialog.showModal()
+  // 重建中才轮询；只是打开看的话状态是静态的，别白耗电。
+  if (!rebuilding) return
   while (dialog.open) {
     const now = await api(`/api/cards/${card.id}/rag`).catch(() => null)
     if (!now) break
@@ -9974,10 +10033,7 @@ const rebuildRag = guard(async card => {
       bar.max = 1
       bar.value = 1
       if (now.error) { line.textContent = now.error; bar.value = 0 } // 建索引失败了：原因留在窗里，玩家看完再关
-      else {
-        line.textContent = now.ready ? t`建好了：${now.entries} 条，召回即刻生效` : t`没有要索引的条目`
-        setTimeout(() => dialog.close(), 1200)
-      }
+      else line.textContent = now.ready ? t`建好了：${now.entries} 条，召回即刻生效` : t`没有要索引的条目`
       break
     }
     bar.max = Math.max(1, now.total)
