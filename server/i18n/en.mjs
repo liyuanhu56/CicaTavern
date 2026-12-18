@@ -1905,7 +1905,6 @@ export default {
   "这个对话注册的宏太多了（最多 {0} 个）": "This chat has too many registered macros (at most {0})",
   "每种用途最多 {0} 个条目": "At most {0} entries per use",
   "这张卡会被换掉的素材超过 500MB，留不了备份：没有动。先导出一份留着，或者在卡里删掉用不着的图片": "The assets of this card that would be replaced are over 500MB, too big to keep a backup: nothing was changed. Export a copy first, or delete pictures the card doesn't need",
->>>>>>> 5e5b485
 }
 
 // Whole messages from the modules bin/launch.mjs loads on its own (store.mjs,
