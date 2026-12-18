@@ -1020,7 +1020,7 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets) {
         }
         ctx.messages = [...byId.values()].sort((a, b) => a.message_id - b.message_id)
         chat.length = 0
-        for (const m of ctx.messages) chat[m.message_id] = { name: m.name, is_user: m.role === 'user', is_system: Boolean(m.hidden), mes: m.message }
+        for (const m of ctx.messages) chat[m.message_id] = { name: m.name, is_user: m.role === 'user', is_system: Boolean(m.hidden), mes: m.message, ...(m.state ? { variables: mvuShape(m.state) } : {}) }
       }
       ctx.vars.latest = fresh.latest && typeof fresh.latest === 'object' ? fresh.latest : {}
       if (ctx.messageId === ctx.lastId) ctx.vars.message = ctx.vars.latest
@@ -1942,8 +1942,10 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets) {
     },
   }
   // Floor ids as indexes, as SillyTavern's chat array has them (floors not handed to this frame stay empty).
+  // `variables`: as SillyTavern keeps them (an object or one per swipe) — a script that reads the chat off
+  // `SillyTavern.getContext().chat` reads a floor's state straight from there, without getVariables.
   const chat = []
-  for (const m of ctx.messages || []) chat[m.message_id] = { name: m.name, is_user: m.role === 'user', is_system: Boolean(m.hidden), mes: m.message }
+  for (const m of ctx.messages || []) chat[m.message_id] = { name: m.name, is_user: m.role === 'user', is_system: Boolean(m.hidden), mes: m.message, ...(m.state ? { variables: mvuShape(m.state) } : {}) }
 
   // The player's message a card added (createChatMessages): SillyTavern puts it at the end of the chat, a floor of its
   // own with the latest floor's variables; here it waits in the input box until the card's /trigger sends it as the
@@ -1962,7 +1964,7 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets) {
     const inherited = messageVars.get(before) ?? mvuShape(ctx.vars.latest)
     ctx.messages = [...(ctx.messages || []).filter(m => m.message_id < id), { message_id: id, name, role: 'user', message: text, state: clone(inherited.stat_data ?? {}) }]
     messageVars.set(id, clone(inherited))
-    chat[id] = { name, is_user: true, is_system: false, mes: text }
+    chat[id] = { name, is_user: true, is_system: false, mes: text, variables: clone(inherited) }
     ctx.lastId = id
   }
   function dropWaiting() {

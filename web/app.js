@@ -8,7 +8,7 @@ import { pluginRunnable } from '/shared/plugin-state.js'
 import { basicField, fieldsOf } from '/basic-options.js'
 import { allowLibraries, broadcastBusy, broadcastChat, broadcastChatVars, broadcastEvent, broadcastInput, cardAudio, broadcastRelay, broadcastSheet, broadcastState, floorsWithState, forgetScriptVariables, frameListens, frameStorageRoom, installFrameBridge, moveOldFrameStorage, storedFrameStorage, storedVariables } from '/compat.js'
 import { forgetFrameData } from '/frame-idb.js'
-import { SLASH_NEEDS, TAVERN_EVENTS, frameNeed, runsOnPage } from '/shared/th-api.js'
+import { MVU_EVENTS, SLASH_NEEDS, TAVERN_EVENTS, frameNeed, runsOnPage } from '/shared/th-api.js'
 import { floorsIn, floorsOf, hiddenRuns, roundsOf } from '/shared/hide-floors.js'
 import { renderUsage } from '/usage.js'
 import { initPresets } from '/presets.js'
@@ -510,6 +510,59 @@ function openUsage() {
 }
 
 // ─── API ────────────────────────────────────────────────────────────────
+// ─── MVU 的页面全局（window.Mvu）──────────────────────────────────────────
+// 酒馆里 MagVarUpdate 的脚本框架把 `Mvu` 写到宿主页（window.parent.Mvu），卡的脚本从那里读它
+// （玲珑阁等：window.parent.Mvu）。这里由页面自己提供：读写当前打开对话的楼层变量，走已存的
+// 接口（frameHandlers.state 的 PUT state、/api/mvu/parse），服务器的 MVU 解析器照常生效。
+// 没有打开的对话时读不到（返回 null），和酒馆里 MVU 没加载时一样。
+const mvuShape = state => ({ ...state, stat_data: state, display_data: state, delta_data: {} })
+const mvuFloorId = option => {
+  const id = option?.message_id
+  if (id === undefined || id === null || id === 'latest') return ui.chat ? ui.chat.path.length - 1 : -1
+  const n = Number(id)
+  return Number.isFinite(n) && n < 0 ? ui.chat.path.length + n : n
+}
+const hostMvu = {
+  events: { ...MVU_EVENTS },
+  getMvuData: (option = null) => {
+    const chat = ui.chat
+    if (!chat) return null
+    const at = option && option.type === 'chat' ? chat.path.length - 1 : mvuFloorId(option)
+    const floor = chat.path[Math.max(0, Math.min(at, chat.path.length - 1))]
+    return floor ? mvuShape(floor.state ?? {}) : null
+  },
+  replaceMvuData: async (data, option = null) => {
+    if (!ui.chat) throw new Error(t`没有打开的对话`)
+    const state = data && typeof data.stat_data === 'object' && data.stat_data ? data.stat_data : data
+    const view = await api(`/api/chats/${ui.chat.id}/state`, { method: 'PUT', body: { state: state && typeof state === 'object' ? state : {} } })
+    if (stillOpen(ui.chat.id)) ui.chat = view
+    return true
+  },
+  parseMessage: async (message, oldData = null) => {
+    const state = oldData && typeof oldData.stat_data === 'object' && oldData.stat_data ? oldData.stat_data : oldData ?? {}
+    const { state: next } = await api('/api/mvu/parse', { method: 'POST', body: { text: String(message ?? ''), state } })
+    return { ...mvuShape(next) }
+  },
+  isDuringExtraAnalysis: () => false,
+  getMvuVariable: (data, path, { default_value } = {}) => {
+    const keys = String(path ?? '').split('/').filter(Boolean)
+    let at = data && data.stat_data
+    for (const key of keys) at = at && typeof at === 'object' ? at[key] : undefined
+    return at === undefined ? default_value : at
+  },
+  setMvuVariable: async (data, path, value) => {
+    const keys = String(path ?? '').split('/').filter(Boolean)
+    let at = data.stat_data
+    for (const key of keys.slice(0, -1)) {
+      if (!at || typeof at !== 'object') return false
+      at = at[key] ?? (at[key] = {})
+    }
+    if (at && typeof at === 'object' && keys.length) at[keys.at(-1)] = value
+    return true
+  },
+}
+window.Mvu = hostMvu
+
 async function api(path, { method = 'GET', body } = {}) {
   const timing = perf.start('fetch')
   const res = await fetch(path, {
