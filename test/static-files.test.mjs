@@ -11,7 +11,8 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 async function scripts(dir, base = '') {
   const found = []
   for (const entry of await readdir(dir, { withFileTypes: true })) {
-    if (entry.isDirectory()) found.push(...await scripts(path.join(dir, entry.name), `${base}${entry.name}/`))
+    // web/vendor: the card frames' libraries, served by /vendor/ (server/http.mjs), not in the STATIC table.
+    if (entry.isDirectory() && entry.name !== 'vendor') found.push(...await scripts(path.join(dir, entry.name), `${base}${entry.name}/`))
     else if (/\.m?js$/.test(entry.name)) found.push(`${base}${entry.name}`)
   }
   return found
