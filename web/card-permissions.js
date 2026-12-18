@@ -8,9 +8,12 @@ import { cardTrusted, setCardTrusted } from '/frame-trust.js'
 /**
  * @param deps - { el, permissions (createFramePermissions), onRelayChange(cardId) (frames already open learn the
  *   addresses their card may reach) }
+ *   Only for a card: cardNow(id) (the card as the list has it now: scriptsOff, scriptsLock, workshopHeld),
+ *   switchScripts(card, on) (关掉脚本 / 打开脚本, the list read again when it is done), openWorkshop() (where a hold
+ *   of the workshop's is lifted).
  * @returns { open(card) }
  */
-export function initCardPermissions({ el, permissions, onRelayChange }) {
+export function initCardPermissions({ el, permissions, onRelayChange, cardNow = null, switchScripts = null, openWorkshop = null }) {
   let dialog = null
 
   const CHOICES = [
@@ -31,6 +34,28 @@ export function initCardPermissions({ el, permissions, onRelayChange }) {
    */
   function open(card) {
     dialog = dialog ?? (document.body.appendChild(el('dialog', { class: 'dialog card-permissions', 'aria-label': t`卡片界面权限` })))
+    /** 这张卡的脚本: on or off (the whole of its code), ahead of what it may do while on. A card's only. */
+    const scriptsRow = () => {
+      const now = cardNow?.(card.id)
+      if (!now || !switchScripts || card.preset || card.plugin) return null
+      const held = now.workshopHeld && !now.scriptsOff
+      const text = held
+        ? [now.workshopHeld === 'abyss' ? t`脚本先关着：深渊区已关闭` : now.workshopHeld === 'adult' ? t`脚本先关着：成人内容已关闭` : t`脚本先关着：工坊的记录没读到`, now.workshopHeld === 'abyss' ? t`这张卡来自深渊区。在工坊的「源」里开启深渊区后，脚本照常运行` : now.workshopHeld === 'adult' ? t`这张卡是成人内容。在工坊的设置里打开成人内容后，脚本照常运行` : t`刷新页面再试`]
+        : now.scriptsOff
+          ? [t`这张卡的脚本：关着`, now.scriptsLock ? t`这张卡被工坊标为恶意内容，脚本是应用关掉的` : t`卡里的代码一概不运行：酒馆助手脚本停下，消息里的网页界面只显示、不能点。打开后照常运行。`]
+          : [t`这张卡的脚本：开着`, t`关掉后卡里的代码一概不运行：酒馆助手脚本停下，消息里的网页界面只显示、不能点。对话和设置都不变，随时能再打开。`]
+      const button = held
+        ? el('button', { type: 'button', class: 'btn small', text: t`去工坊看看`, onclick: () => { dialog.close(); openWorkshop?.() } })
+        : el('button', { type: 'button', class: `btn small${now.scriptsOff ? ' primary' : ''}`, text: now.scriptsOff ? t`打开脚本` : t`关掉脚本`, onclick: async () => {
+            button.disabled = true
+            try {
+              await switchScripts(now, Boolean(now.scriptsOff))
+            } finally {
+              render()
+            }
+          } })
+      return el('div', { class: `cp-row cp-scripts${now.scriptsOff || held ? ' off' : ''}` }, [el('div', { class: 'cp-text' }, [el('span', { class: 'cp-title', text: text[0] }), el('span', { class: 'hint', text: text[1] })]), button])
+    }
     const render = () => {
       const kept = permissions.of(card.id)
       const trusted = cardTrusted(card.id)
@@ -70,6 +95,7 @@ export function initCardPermissions({ el, permissions, onRelayChange }) {
               : t`卡里的界面自己再开一层窗口（比如终端）时需要它。开了以后卡里的脚本和这个页面同源，能读你的对话、改界面；API key 读不到。`,
             el('input', { type: 'checkbox', checked: trusted, onchange: event => { setCardTrusted(card.id, event.target.checked); render() } }),
           ),
+          scriptsRow(),
           row(t`自己发送输入框里的内容`, card.preset ? t`你没有点它、它自己发出去的时候；每发一次按一轮对话计费。在脚本的窗口里点它的按钮发送算你自己发的，不用问。` : t`你没有点它、它自己发出去的时候；每发一次按一轮对话计费。在卡片界面里点它的按钮发送算你自己发的，不用问。`, choice(kept.send, t`自己发送输入框里的内容`, pick('send'))),
           row(t`自己调用模型`, card.preset ? t`每次按一次对话计费，内容不进对话。在服务器上运行的脚本也照这一项来，它们没法当场问你，没允许时会提示。` : t`比如生成角色信息；每次按一次对话计费，内容不进对话。`, choice(kept.generate, t`自己调用模型`, pick('generate'))),
           // 专门复核 W2: a card from the workshop changing the preset its chat uses (it can change no other).
