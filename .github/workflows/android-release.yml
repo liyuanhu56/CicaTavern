@@ -1,0 +1,63 @@
+# 同 android-apk.yml 的云端构建，但把 APK 挂到仓库的 Release（标签 latest），
+# 手动触发：手机浏览器可以直接从 GitHub 下载固定直链，不用先开 Actions 拿产物。
+#   https://github.com/<owner>/CicaTavern/releases/download/latest/cicatavern-arm64.apk
+# 每次触发都用当前分支源码重打，覆盖旧的 latest 资产（同签名 debug key，可覆盖安装）。
+name: Android APK to Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Runtime dependencies
+        run: npm install --omit=dev --no-audit --no-fund
+
+      - name: Models and offline-TTS payload
+        run: node scripts/stage-models.mjs
+
+      - name: nodejs-mobile prebuilt
+        run: |
+          curl -fsSL -o /tmp/nm.zip \
+            https://github.com/nodejs-mobile/nodejs-mobile/releases/download/v18.20.4/nodejs-mobile-v18.20.4-android.zip
+          unzip -q /tmp/nm.zip -d /tmp/nm
+          so=$(find /tmp/nm -name libnode.so -path '*arm64-v8a*' | head -1)
+          root=$(dirname "$(dirname "$(dirname "$so")")")
+          mkdir -p android/vendor
+          mv "$root" android/vendor/nodejs-mobile
+          test -f android/vendor/nodejs-mobile/bin/arm64-v8a/libnode.so
+
+      - name: SDK components
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-35" "build-tools;35.0.1" "ndk;28.1.13356709" "cmake;3.22.1" >/dev/null
+
+      - name: assembleRelease
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Put the APK on the latest Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk cicatavern-arm64.apk
+          gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create latest --repo "$GITHUB_REPOSITORY" \
+                 --title "最新测试版 APK（自动构建）" --prerelease \
+                 --notes "每次手动触发重新构建并覆盖。装 debug 签名，可覆盖安装。"
+          gh release upload latest cicatavern-arm64.apk --repo "$GITHUB_REPOSITORY" --clobber
