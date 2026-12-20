@@ -691,6 +691,8 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
   const selector = anchors.join(',')
   const MARK = 'data-agent-tavern-anchor'
   const BOX = 'data-agent-tavern-mirror'
+  // The most of a card's own styles sent to the floors' frames at once.
+  const MIRROR_CSS_MOST = 200000
   const DROP = 'script, iframe, frame, frameset, object, embed, link, meta, base, noscript, template'
   const URL_ATTR = /^(href|src|srcset|action|formaction|xlink:href|poster|background|data)$/i
   /** `root` (a copy) without code: no script or page in it, no on… handler, no javascript: address, none of ours. */
@@ -855,6 +857,17 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
       const items = [...roots].filter(([, el]) => el.isConnected).map(([id, el]) => ({ ...firsts.get(id), width: Math.round(el.getBoundingClientRect().width) }))
       if (items.length) post('mirrorPut', { messageId: ctx.messageId, gone: [], items })
     })
+    // The card's styles, from its scripts' window (mirrorStyle): its page scripts style its markup page-wide with
+    // <style> elements (in SillyTavern they style the floors too); here they go into this frame, whose body is the
+    // floor's own card face, so it is laid out as its scripts lay it out there.
+    const sheet = document.createElement('style')
+    sheet.setAttribute('data-agent-tavern', 'mirror-css')
+    window.addEventListener('message', event => {
+      const css = event.source === host && typeof event.data?.agentTavernMirrorStyle === 'string' ? event.data.agentTavernMirrorStyle : null
+      if (css === null) return
+      if (sheet.textContent !== css) sheet.textContent = css
+      if (!sheet.isConnected) document.head.append(sheet)
+    })
     window.addEventListener('message', event => {
       const patch = event.source === host && event.data?.agentTavernMirrorPatch
       if (!patch || !Array.isArray(patch.items)) return
@@ -993,6 +1006,7 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
     if (!m || typeof m.frame !== 'string') return
     // The reply's frame is gone (taken away, the chat drawn anew): its copies go with it.
     if (m.op === 'drop') {
+      styledFrames.delete(m.frame)
       for (const [key, item] of [...kept]) if (item.frame === m.frame) drop(key)
       return
     }
@@ -1033,6 +1047,10 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
         watch.observe(box, { subtree: true, childList: true, attributes: true, characterData: true })
       }
       place()
+      if (!styledFrames.has(m.frame)) {
+        styledFrames.add(m.frame)
+        sendStyle(true)
+      }
     } else if (m.op === 'event') {
       const key = keyOf(m.frame, String(m.id ?? ''))
       const item = kept.get(key)
@@ -1070,6 +1088,32 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
   window.addEventListener('submit', event => {
     if (event.target?.closest?.(`[${BOX}]`)) event.preventDefault()
   })
+  // The card's styles its scripts put on the page (<style> elements, mirrorStyle): the floors' frames get them, so the
+  // card face is laid out there as the scripts lay it out here. What a copy itself carries is markup, not a style of
+  // the page's; ours is told apart by its data-agent-tavern mark. A frame that sends its pieces before a style was put
+  // (or one that loaded again) asks for it with its put.
+  let lastCss = ''
+  const styledFrames = new Set()
+  const cssOf = () =>
+    [...document.querySelectorAll('style')]
+      .filter(el => !el.closest(`[${BOX}]`) && !el.hasAttribute('data-agent-tavern'))
+      .map(el => el.textContent ?? '')
+      .join('\n\n')
+      .slice(0, MIRROR_CSS_MOST)
+  const sendStyle = force => {
+    const css = cssOf()
+    if (!force && css === lastCss) return
+    lastCss = css
+    post('mirrorStyle', { css })
+  }
+  let cssTimer = 0
+  new MutationObserver(() => {
+    if (cssTimer) return
+    cssTimer = setTimeout(() => {
+      cssTimer = 0
+      sendStyle(false)
+    }, 120)
+  }).observe(document.documentElement, { childList: true, subtree: true, characterData: true })
   // The copies of frames no longer on the page (the chat drawn anew, another branch) go with them.
   const prune = () => {
     if (!kept.size) return
@@ -3824,7 +3868,9 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets, makeMir
 }
 
 // 回复里的卡面由卡脚本接管 (plans/63): what a reply's frame and a card's scripts' window say to each other through the page.
-const MIRROR_OPS = ['mirrorPut', 'mirrorEvent', 'mirrorPatch', 'mirrorAlive', 'mirrorHello']
+const MIRROR_OPS = ['mirrorPut', 'mirrorEvent', 'mirrorPatch', 'mirrorAlive', 'mirrorHello', 'mirrorStyle']
+// The most of a card's own styles relayed to the floors' frames at once.
+const MIRROR_CSS_MOST = 200000
 // The most pieces of a card face one message carries.
 const MIRROR_MOST = 50
 // The player's click or key on a card's face in a reply, and how long after it the card's scripts answering it count as
@@ -3899,6 +3945,14 @@ export function installFrameBridge(handlers) {
         const target = frame.dataset.script ? document.querySelector(`iframe[data-frame="${CSS.escape(String(args.frame ?? ''))}"]`) : null
         if (!target || target.dataset.script || target.dataset.card !== card || !frameListens(target)) return
         target.contentWindow?.postMessage({ agentTavernMirrorPatch: { items: Array.isArray(args.items) ? args.items.slice(0, MIRROR_MOST) : [] } }, '*')
+        return
+      }
+      // The card's own styles its scripts put on their page: relayed to every reply frame of the card (from a script's
+      // window only; the floors' frames receive it as agentTavernMirrorStyle).
+      if (data.op === 'mirrorStyle') {
+        if (!frame.dataset.script) return
+        const css = typeof args.css === 'string' ? args.css.slice(0, MIRROR_CSS_MOST) : ''
+        for (const other of document.querySelectorAll('iframe.card-frame:not([data-script])')) if (other.dataset.card === card && frameListens(other)) other.contentWindow?.postMessage({ agentTavernMirrorStyle: css }, '*')
         return
       }
       if (data.op === 'mirrorHello') {
