@@ -11572,6 +11572,7 @@ const ownOptionsOf = presetId => (isBuiltinCopy(presetId) ? cleanBuiltinOptions(
 // 联网: the provider searches the web for this chat's turns when the model asks, as SillyTavern's
 // 「Enable web search」 does. Only models whose provider has a search of its own (providers.mjs webSearchKind).
 const SEARCH_BY = {
+  get app() { return t`应用自己联网搜索和打开网页，不另收费` },
   get anthropic() { return t`Anthropic 的网页搜索，每次搜索另收费` },
   get openai() { return t`OpenAI 的网页搜索，每次搜索另收费` },
   get openrouter() { return t`OpenRouter 的联网插件，每轮约另收 0.02 美元` },
@@ -11591,7 +11592,7 @@ function renderSearchButton() {
   button.classList.toggle('unavailable', !kind)
   button.disabled = ui.generating
   button.title = !kind
-    ? t`联网搜索：这个模型用不了（Anthropic 接口的 Claude、OpenAI Responses 接口和 OpenRouter 的模型可以）`
+    ? t`联网搜索：这个模型用不了，换一个模型再试`
     : on
       ? t`联网搜索已打开：需要现实世界的信息时，模型会先搜网页（${SEARCH_BY[kind]}）。点一下关掉`
       : t`联网搜索：打开后，需要现实世界的信息时模型会先搜网页（${SEARCH_BY[kind]}）`
@@ -11601,7 +11602,7 @@ const toggleSearch = guard(async () => {
   const chat = ui.chat
   const kind = searchKindOf(chat)
   if (!chat || ui.generating) return
-  if (!kind) return toast(t`这个模型用不了联网搜索：Anthropic 接口的 Claude、OpenAI Responses 接口和 OpenRouter 的模型可以。`)
+  if (!kind) return toast(t`这个模型用不了联网搜索：换一个模型再试。`)
   // A search goes out from the provider: what a file says may go along with it.
   if (!chat.webSearch && chat.cardId === DIRECT_CARD && (await toolsUi?.catch(() => null))?.folders().length
     && !confirm(t`这段对话能用文件。联网搜索的词由供应商直接发出去，文件里的内容可能跟着出去，这一步拦不住。还是要打开联网搜索？`)) return
@@ -11690,6 +11691,15 @@ const undoFiles = guard(async run => {
   else toast(done.undone.length ? t`已改回：${done.undone.join(t`、`)}` : t`文件已经是之前的样子`)
 })
 
+/** A URL's site, as the page names it. */
+function hostOf(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '')
+  } catch {
+    return String(url ?? '')
+  }
+}
+
 /** One thing the assistant did with a tool, as the page says it. */
 function stepText({ name, args = {}, summary }) {
   const path = summary?.path ?? args.path ?? ''
@@ -11701,6 +11711,8 @@ function stepText({ name, args = {}, summary }) {
   if (name === 'edit_file') return t`改 ${path}`
   if (name === 'move_file') return t`移动 ${path} → ${summary?.to ?? args.to ?? ''}`
   if (name === 'delete_file') return t`删除 ${path}`
+  if (name === 'web_search') return t`搜网页「${args.query ?? ''}」`
+  if (name === 'web_open') return t`打开网页 ${hostOf(args.url)}`
   return name
 }
 

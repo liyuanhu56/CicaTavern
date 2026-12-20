@@ -85,7 +85,8 @@ test('which providers search: OpenRouter on any interface, Claude on Anthropic M
   assert.equal(webSearchKind(at('openai-completions', 'https://api.deepseek.com'), 'deepseek-chat'), null)
   assert.equal(webSearchKind(at('openai-completions', 'not a url'), 'x'), null)
   const choices = providerChoices([normalizeProvider({ name: 'A', api: 'anthropic-messages', baseURL: 'https://api.anthropic.com', apiKey: KEY, models: [{ id: 'claude-opus-5-5' }, { id: 'other' }] })])
-  assert.deepEqual(choices.map(c => c.search), ['anthropic', null])
+  // A model whose provider has no search of its own searches through the app (tools/web.mjs).
+  assert.deepEqual(choices.map(c => c.search), ['anthropic', 'app'])
 })
 
 test('Anthropic: the web_search tool, the query, the pages (cited first, http only), and the words before the search dropped', async t => {

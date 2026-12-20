@@ -794,7 +794,7 @@ CicaTavern 会弹出的报错：原文（中文和英文界面各一行）、什
 - 英文：(Web search is on for this chat: this provider or model may not support it. Click the globe left of the input box to turn it off and try again.)
 - 出现在：发出一轮对话时，跟在供应商的报错后面
 - 原因：这个对话开着「联网」，而不少供应商、中转站或模型不支持联网搜索的参数，会直接拒绝整个请求。
-- 解决：点输入框左边的地球图标关掉联网再发；要联网的话换一个支持搜索的供应商或模型。
+- 解决：点输入框左边的地球图标关掉联网再发；要联网的话换一个支持搜索的供应商或模型。也可以换用应用自己联网的模型（供应商不带搜索的都走应用自己搜索），不过中转站不支持时，是连应用的搜索工具一起拒绝的，只能关掉联网再发。
 
 ## 模型只返回了工具调用，插件没有给出正文 {#err-plugin-only-calls}
 

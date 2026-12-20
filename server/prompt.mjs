@@ -431,6 +431,14 @@ export function webSearchNote() {
 }
 
 /**
+ * The turn's word on 联网 where the app searches itself (tools/web.mjs, a tool the provider has not): the same
+ * when to search, told as a tool call so the provider need not support searching.
+ */
+export function appWebSearchNote() {
+  return '<联网搜索>\n这一轮可以搜索网页。玩家问到、或剧情需要现实世界的信息（时事、真实的地点和人物、作品资料等）时，先调用 web_search 工具查一下再接着写；不用搜就直接照常写正文。搜索是幕后的：正文里不提搜索，不写网址和引用标注。\n</联网搜索>'
+}
+
+/**
  * The user message for one turn.
  * @param opening - the greeting, only on a chat's first turn (already prompt-processed).
  * @param entries - rendered keyword-triggered entries `{ title, text }`.

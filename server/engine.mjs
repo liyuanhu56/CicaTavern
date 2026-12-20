@@ -10,14 +10,14 @@ import { asksChoices, asksNoNotes, asksSelfCheck, choicesInstruction, continueLe
 import { DIRECT_CARD, VN_ID, BASIC_ID, openReasoning, builtinBase, builtinOptions, choicesOf, isBuiltinCopy, otherChoices } from '../web/shared/basic.js'
 import { cleanReferences, referenceBlock } from './forge/references.mjs'
 import { appHelp, helpSystem, lookupLabel, lookupLine, lookupMark, lookupOf, MAX_LOOKUPS, retrieve, runLookup } from './help.mjs'
-import { ASK_TOKENS, callGate, callId, callKey, callMarks, keptStep, MAX_STEPS, nativeCall, nativeResult, resultBlock, SAME_CALL, toolCall, withSteps } from './tools/calls.mjs'
+import { ASK_TOKENS, callGate, callId, callKey, callMarks, keptStep, MAX_STEPS, nativeCall, nativeResult, resultBlock, SAME_CALL, toolCall, toolsText, withSteps } from './tools/calls.mjs'
 import { GUIDE_BLOCK, guideBlock } from './guide-text.mjs'
 import { WEAR_BLOCK, wearBlock } from './wear.mjs'
 import { applyMark, applySet, PLOT_BLOCK, plotBlock, progressOn, sceneOf } from '../web/shared/plot.js'
 import { isNewEnding, noteEnding } from './plot-endings.mjs'
 import { judgeRequest, readJudge } from './plot.mjs'
 import { chatMaterial } from './roster.mjs'
-import { buildTurnPrompt, chatTemplates, drawnEntries, everyTurnReminder, openingBlock, placeDeep, renderEntry, replaceMacros, takeDeep, templateText, webSearchNote } from './prompt.mjs'
+import { appWebSearchNote, buildTurnPrompt, chatTemplates, drawnEntries, everyTurnReminder, openingBlock, placeDeep, renderEntry, replaceMacros, takeDeep, templateText, webSearchNote } from './prompt.mjs'
 import { applyStateUpdates, applyWrites, displayText, keepReadOnly, stateWrites, withoutOpenEnd, writeLabels } from './state.mjs'
 import { choiceFights, cutAtGate, replyMarks } from '../web/shared/game/marks.js'
 import { cgList, readCgs, usedCgs } from './card-cgs.mjs'
@@ -68,6 +68,7 @@ import { memoryOf, memoryOnlyInstruction, memoryRequest, memoryText, mergeEntrie
 import { span } from './perf.mjs'
 import { cardScriptsFor } from './card-scripts.mjs'
 import { turnInjections } from './injections.mjs'
+import { createWebSearchTool } from './tools/web.mjs'
 
 // The preset's per-turn block in a turn's message (buildTurnPrompt).
 const PRESET_BLOCK = /\n*<预设指令>\n[\s\S]*?\n<\/预设指令>/
@@ -179,8 +180,9 @@ function friendlyError(message, subscription) {
   return text
 }
 
-// The 联网 note as a new turn's message ends with it (webSearchNote).
+// The 联网 note as a new turn's message ends with it (webSearchNote / appWebSearchNote).
 const SEARCH_NOTE = () => `\n\n${webSearchNote()}`
+const APP_SEARCH_NOTE = () => `\n\n${appWebSearchNote()}`
 
 // 继续生成: after the reply as far as it went, what the model is asked (SillyTavern's /continue nudge, said for a story).
 export { joinContinued }
@@ -479,7 +481,40 @@ const helpOn = chat => chat.cardId === DIRECT_CARD && chat.appHelp !== false
  * @param onNotice - (chat, kind, nodeId?) once something a plugin with `system` reads has been saved (plans/56 第三节):
  *   compaction, compactionStarted, compactionFailed, compactionEdited, memory.
  */
-export function createEngine(store, isolation, ledger = null, { subscription = null, rulebooks = null, simbooks = null, app = { version: '', platform: '' }, tools = null, onSaveWarning = null, transport = null, onNotice = () => {}, rag = null } = {}) {
+/**
+ * The tools of a turn when more than one kind is there (直连对话's files, 联网 the app does itself):
+ * one set to the model, each call given to the set that knows it.
+ */
+function combineToolsets(list) {
+  const tools = list.filter(Boolean)
+  if (!tools.length) return null
+  if (tools.length === 1) return tools[0]
+  const names = () => [...new Set(tools.flatMap(tool => [...tool.names]))]
+  return {
+    names: new Set(tools.flatMap(tool => [...tool.names])),
+    defs: tools.flatMap(tool => tool.defs),
+    section: native => tools.map(tool => tool.section(native)).join('\n\n'),
+    system: native => toolsText(tools.map(tool => tool.section(native)), { native }),
+    get run() {
+      return tools.find(tool => tool.run)?.run ?? null
+    },
+    changed: () => tools.some(tool => tool.changed?.()),
+    async step(call, options) {
+      const owner = tools.find(tool => tool.names.has(call.name))
+      if (!owner) return { text: `出错：没有「${call.name}」这个工具，能用的是：${names().join('、')}`, ok: false }
+      return owner.step(call, options)
+    },
+    /** Asked when the turn has used a lot: true to go on (the file tools ask the player, the search does not). */
+    async goOn(tokens, options) {
+      const owner = tools.find(tool => tool.goOn)
+      return owner ? owner.goOn(tokens, options) : true
+    },
+  }
+}
+
+export function createEngine(store, isolation, ledger = null, { subscription = null, rulebooks = null, simbooks = null, app = { version: '', platform: '' }, tools = null, onSaveWarning = null, transport = null, onNotice = () => {}, rag = null, web = null } = {}) {
+  // 联网 the app does itself (tools/web.mjs): the search page to read (a test's own), else Bing's.
+  const searchBase = web?.baseURL ?? undefined
   const notice = (chat, kind, nodeId) => {
     try {
       onNotice(chat, kind, nodeId)
@@ -1072,7 +1107,13 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
         let prompt = node.prompt ?? node.text
         // A searched turn keeps its 联网 note while 联网 is on (the history stays as sent, the cache hits); with it
         // off, the note goes, so no turn reads that it may search (the first turn after switching writes the cache again).
-        if (!chat.webSearch && prompt.endsWith(SEARCH_NOTE())) prompt = prompt.slice(0, -SEARCH_NOTE().length)
+        if (!chat.webSearch) {
+          for (const note of [SEARCH_NOTE(), APP_SEARCH_NOTE()]) {
+            if (!prompt.endsWith(note)) continue
+            prompt = prompt.slice(0, -note.length)
+            break
+          }
+        }
         // Its 聊天中 @深度 blocks went where they were for that turn only: this turn's own go in at their depth.
         prompt = takeDeep(prompt).text
         const content = index < stripBefore ? stripDynamicText(prompt) : prompt
@@ -1405,8 +1446,12 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
       // 联网: the provider's own search, when this chat has it on and the model has one. A new turn's
       // message says when to search (kept with the turn, so a regenerate sends the same).
       const webSearch = Boolean(chat.webSearch && target.api && webSearchKind(target.provider, target.modelId))
-      // Its words are for a story; 直连对话 has the search tool and needs no more said.
-      const withSearchNote = p => (webSearch && !userNode && chat.cardId !== DIRECT_CARD ? { ...p, prompt: `${p.prompt}${SEARCH_NOTE()}` } : p)
+      // 联网 where the provider has no search of its own (a relay, DeepSeek, GLM, a local model): the app searches
+      // and reads the pages itself (tools/web.mjs web_search / web_open), as tools of the turn. So the button works
+      // for every API model, not only for the providers above.
+      const ownSearch = Boolean(chat.webSearch && target.api && !webSearch && !continued)
+      // Its words are for a story; 直连对话 has the tools themselves and needs no more said.
+      const withSearchNote = p => (userNode || chat.cardId === DIRECT_CARD || !(webSearch || ownSearch) ? p : { ...p, prompt: `${p.prompt}${webSearch ? SEARCH_NOTE() : APP_SEARCH_NOTE()}` })
       prepared = withSearchNote(prepared)
       const newSession = Boolean(parent.compaction)
       // The turn's prompt again with the full variable list, the piled-up copies gone.
@@ -1545,12 +1590,19 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
             return rulesOn(book) && pausesOn(book, ownPreset(chat)) && !userNode?.battle && Boolean(cutAtGate(text, turnStops(book, { spar: (userNode ?? rules)?.spar })).gate)
           }
           // Files (tools/index.mjs), in a 直连对话 the player gave folders.
-          toolset = chat.cardId === DIRECT_CARD && !continued ? await tools?.forTurn(chatId) ?? null : null
+          const fileTools = chat.cardId === DIRECT_CARD && !continued ? await tools?.forTurn(chatId) ?? null : null
+          // 联网 the app does itself (tools/web.mjs): 搜索 and 打开网页 as tools of this turn, wherever the model comes from.
+          const webTools = ownSearch ? createWebSearchTool({ baseURL: searchBase, proxy: isolation.proxy }) : null
+          toolset = combineToolsets([fileTools, webTools])
           // The API's own tool calling where it has it; else, or once a model refuses it, calls as text.
           const pair = `${target.provider.id}/${target.modelId}`
           let native = Boolean(toolset) && nativeTools(target.provider, target.modelId)
           const helpText = helping ? helpSystem(await appHelp(), app) : ''
-          const system = () => [chat.systemPrompt, helpText, toolset?.system(native) ?? ''].filter(Boolean).join('\n\n')
+          // Everything the model is told of its tools, once, whichever kind this turn has.
+          const system = () => {
+            const sections = [fileTools?.section(native), webTools?.section(native)].filter(Boolean)
+            return [chat.systemPrompt, helpText, sections.length ? toolsText(sections, { native }) : ''].filter(Boolean).join('\n\n')
+          }
           // 插件请求钩子 (plans/53; transport-turn.mjs): this turn's, or null. Every request of the story turn passes them
           // (viaHooks); what they change goes out this once and is not kept with the turn, so a regenerate runs them again.
           const settingsNow = await store.getSettings()
@@ -1941,6 +1993,11 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
           if (outcome.api?.truncated === true) outcome = { ...outcome, api: { ...outcome.api, capFrom: capFrom(cap, target.provider, outcome.api) } }
           if (usage) outcome = { ...outcome, tokens: { ...(outcome.stopped ? usage : addUsage(usage, outcome.tokens)), ...(toolSteps.length && outcome.tokens ? { prompt: outcome.tokens.prompt ?? (outcome.tokens.input ?? 0) + (outcome.tokens.cacheRead ?? 0) + (outcome.tokens.cacheWrite ?? 0) } : {}) } }
           if (lookups.length) outcome = { ...outcome, lookups }
+          // 联网 the app did: what was searched and the pages it read, as a provider's own search leaves them.
+          if (webTools) {
+            const found = webTools.result()
+            if (found) outcome = { ...outcome, search: found }
+          }
           if (sentAs) outcome = { ...outcome, sentAs }
         } catch (error) {
           // The provider tells the tokens at the end of an answer, so this one has none. An update block it finished still counts.

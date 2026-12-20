@@ -245,7 +245,7 @@ export function createTools(store, { features = {}, onPending = () => {}, guard:
     return seen.get(chatId)
   }
 
-  /** The tools of a turn: null when the chat has none; else { names, system(native), defs, run, step(call, { signal }) }. */
+  /** The tools of a turn: null when the chat has none; else { names, section(native), system(native), defs, run, step(call, { signal }) }. */
   async function forTurn(chatId) {
     const folders = await foldersOf(chatId)
     if (!folders.length) return null
@@ -255,6 +255,9 @@ export function createTools(store, { features = {}, onPending = () => {}, guard:
     history.prune().catch(() => {})
     return {
       names: new Set(FILE_TOOLS),
+      // What the model is told of them: the section alone, or with the app's general words on tools (another turn's
+      // tools, 联网 the app does itself, go beside it).
+      section: native => fileToolsText(folders, { native }),
       system: native => toolsText([fileToolsText(folders, { native })], { native }),
       defs: fileToolDefs(folders),
       run,

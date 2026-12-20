@@ -421,7 +421,9 @@ export function providerChoices(providers) {
       group: provider.name,
       provider: provider.id,
       listed: true,
-      search: webSearchKind(provider, model.id),
+      // 'app': the provider has no search of its own, so the app searches and reads the pages itself (tools/web.mjs);
+      // the 联网 button works for every API model then, relays included.
+      search: webSearchKind(provider, model.id) ?? 'app',
       // What its 思考 follows by default, for the chat's own pick (顶栏): the provider set to 关闭; a Claude model
       // on the Anthropic API going by 设置's 思考; one that thinks whatever it is told.
       ...(provider.thinking === 'off' && (provider.api === 'google-generative' || Object.keys(thinkingOff(provider, model.id)).length) ? { thinkingOff: true } : {}),
@@ -486,7 +488,8 @@ function isLoopbackHost(hostname) {
 }
 
 /** This machine or the local network: private and link-local addresses, *.local, a name with no dot. */
-function isLocalNetworkHost(hostname) {
+/** This machine or the local network: refused as a page to open (tools/web.mjs), as it is for a provider's address. */
+export function isLocalNetworkHost(hostname) {
   const host = String(hostname).toLowerCase().replace(/^\[|\]$/g, '')
   if (isLoopbackHost(host) || host.endsWith('.local') || (!host.includes('.') && !host.includes(':'))) return true
   const v4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host)
