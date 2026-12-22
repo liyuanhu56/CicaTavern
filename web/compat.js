@@ -2868,8 +2868,12 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets, makeMir
       window.parent = page
     } catch {}
     // What the stand-in's Function compiles reads for its home (the hop ends here, as in the script frames' stand-in).
+    // Only the four identity names are the stand-in's: the rest stays the page's own (a plain bind on the proxy would
+    // stand between Object.assign and its own statics).
     try {
-      window.__th_st_home__ = page
+      const home = {}
+      for (const name of ['window', 'parent', 'self', 'top']) Object.defineProperty(home, name, { value: page })
+      window.__th_st_home__ = home
     } catch {}
     addEventListener('message', event => {
       if (event.source !== real || !event.data) return
@@ -3885,6 +3889,7 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets, makeMir
       return undefined
     }
   }
+  const fnWrappers = new WeakMap()
   const fakeParent = new Proxy(window, {
     get(target, key) {
       // Compiled through the stand-in parent: the loader hop ends here (window.__th_st_home__ above). A plain
@@ -3920,14 +3925,27 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets, makeMir
       if (key === 'innerHeight') return ctx.scriptFrame ? window.innerHeight : ctx.viewport.height
       if (key === 'innerWidth') return ctx.scriptFrame ? window.innerWidth : ctx.viewport.width
       const value = Reflect.get(target, key)
-      if (typeof value === 'function') return value.bind(target)
-      if (value !== undefined || key in target || typeof key !== 'string') return value
-      // A card the player trusts (frame-trust.js) runs in this page's own origin: what its scripts' installer left on
-      // "SillyTavern's page" (原著指导's XZ_BOOK_DATA, XZ_BOOKS…), a message's frame reads as the same page's global,
-      // as in SillyTavern, where the card's scripts and its floors share one window. The stand-in parent hands them
-      // over read-only, the way its own window would.
-      const theirs = scriptWindowGlobal(key)
-      return theirs === undefined ? value : theirs
+      if (typeof value !== 'function') {
+        if (value !== undefined || key in target || typeof key !== 'string') return value
+        // A card the player trusts (frame-trust.js) runs in this page's own origin: what its scripts' installer left on
+        // "SillyTavern's page" (原著指导's XZ_BOOK_DATA, XZ_BOOKS…), a message's frame reads as the same page's global,
+        // as in SillyTavern, where the card's scripts and its floors share one window. The stand-in parent hands them
+        // over read-only, the way its own window would.
+        const theirs = scriptWindowGlobal(key)
+        return theirs === undefined ? value : theirs
+      }
+      // A call on "SillyTavern's window" runs there, but the function keeps what it carries (Object.assign,
+      // Array.isArray, Promise.all — a plain bind drops them) and stays constructible (new parent.Error): the cards'
+      // installers reach for these through the stand-in parent.
+      let wrapped = fnWrappers.get(value)
+      if (!wrapped) {
+        wrapped = function (...args) {
+          return new.target ? Reflect.construct(value, args) : Reflect.apply(value, target, args)
+        }
+        for (const k of Object.keys(value)) if (!(k in wrapped)) { try { Object.defineProperty(wrapped, k, Object.getOwnPropertyDescriptor(value, k)) } catch {} }
+        fnWrappers.set(value, wrapped)
+      }
+      return wrapped
     },
     // What a card keeps on "SillyTavern's window" (`parent.__its_slot__ = …`, read back as the sign it mounted) is
     // kept on this frame's window, where it reads it from; only the names above stay ours.
@@ -3940,9 +3958,13 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets, makeMir
   // stand-in parent's Function is this frame's own, and `parent` of what it makes would be the stand-in again — a card
   // installing itself that way would hop for ever, compiling its whole source at every hop. So what is compiled through
   // the stand-in parent runs with `window`/`parent` meaning the stand-in itself: the hop ends here, as it ends on
-  // SillyTavern's own page (there `window.parent` of the page is the page).
+  // SillyTavern's own page (there `window.parent` of the page is the page). Only those four names are the stand-in's:
+  // everything else (Object.assign, Array.isArray, new Error…) stays this window's own, as the proxy's stand-ins would
+  // stand between them and their own statics and constructors (原著指导's installer fell over `Object.assign`).
+  const hopHome = {}
+  for (const name of ['window', 'parent', 'self', 'top']) Object.defineProperty(hopHome, name, { value: fakeParent })
   try {
-    window.__th_st_home__ = fakeParent
+    window.__th_st_home__ = hopHome
   } catch {}
   try {
     window.parent = fakeParent
