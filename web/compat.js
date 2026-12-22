@@ -3864,6 +3864,27 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets, makeMir
       return typeof value === 'function' ? value.bind(target) : value
     },
   })
+  // A trusted card's scripts' window (web/card-scripts.js): the one its installer left the card's own globals on
+  // (the loader hop lands there). Found through the page, whose origin this frame shares when trusted; kept by its
+  // frame element, so a window the page made again is found anew.
+  let keptScriptFrame = null
+  const scriptWindowGlobal = key => {
+    if (ctx.trusted !== true || typeof key !== 'string' || ctx.scriptFrame) return undefined
+    try {
+      let frame = keptScriptFrame
+      if (!frame?.isConnected) {
+        const cardId = String(ctx.cardId || '')
+        frame = cardId ? window.top?.document?.querySelector(`iframe.card-frame[data-script][data-card="${CSS.escape(cardId)}"]`) ?? null : null
+        keptScriptFrame = frame
+      }
+      const w = frame?.contentWindow
+      if (!w || w === window) return undefined
+      const theirs = w[key]
+      return theirs === undefined ? undefined : typeof theirs === 'function' ? theirs.bind(w) : theirs
+    } catch {
+      return undefined
+    }
+  }
   const fakeParent = new Proxy(window, {
     get(target, key) {
       // Compiled through the stand-in parent: the loader hop ends here (window.__th_st_home__ above). A plain
@@ -3899,7 +3920,14 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets, makeMir
       if (key === 'innerHeight') return ctx.scriptFrame ? window.innerHeight : ctx.viewport.height
       if (key === 'innerWidth') return ctx.scriptFrame ? window.innerWidth : ctx.viewport.width
       const value = Reflect.get(target, key)
-      return typeof value === 'function' ? value.bind(target) : value
+      if (typeof value === 'function') return value.bind(target)
+      if (value !== undefined || key in target || typeof key !== 'string') return value
+      // A card the player trusts (frame-trust.js) runs in this page's own origin: what its scripts' installer left on
+      // "SillyTavern's page" (原著指导's XZ_BOOK_DATA, XZ_BOOKS…), a message's frame reads as the same page's global,
+      // as in SillyTavern, where the card's scripts and its floors share one window. The stand-in parent hands them
+      // over read-only, the way its own window would.
+      const theirs = scriptWindowGlobal(key)
+      return theirs === undefined ? value : theirs
     },
     // What a card keeps on "SillyTavern's window" (`parent.__its_slot__ = …`, read back as the sign it mounted) is
     // kept on this frame's window, where it reads it from; only the names above stay ours.
