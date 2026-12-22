@@ -2845,6 +2845,17 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets, makeMir
       get: (_, key) => {
         if (key === 'SillyTavern') return tavern
         if (key === 'postMessage') return (...args) => real.postMessage(...args)
+        // The stand-in parent is SillyTavern's window here: itself, and what is compiled through it (the cards' loader
+        // hop) lands here, not hopping for ever (window.__th_st_home__ in the script frames' stand-in).
+        if (key === 'parent' || key === 'window' || key === 'self' || key === 'top') return page
+        if (key === 'Function') {
+          // A plain function, not an arrow: the cards say `new parent.Function(...)` (the loader hop).
+          return function (...args) {
+            const body = String(args[args.length - 1] ?? '')
+            if (/^\s*['"]use strict['"]/.test(body)) return new Function(...args)
+            return new Function(...args.slice(0, -1), 'with (window.__th_st_home__ || window) {\n' + body + '\n}')
+          }
+        }
         try {
           const value = real[key]
           return typeof value === 'function' ? value.bind(real) : value
@@ -2855,6 +2866,10 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets, makeMir
     })
     try {
       window.parent = page
+    } catch {}
+    // What the stand-in's Function compiles reads for its home (the hop ends here, as in the script frames' stand-in).
+    try {
+      window.__th_st_home__ = page
     } catch {}
     addEventListener('message', event => {
       if (event.source !== real || !event.data) return
@@ -3788,6 +3803,39 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets, makeMir
     }
     return wrapped
   }
+  // A script made through "SillyTavern's document" (原著指导's chat persistence hops by a script element, installX's
+  // way): in SillyTavern it runs on SillyTavern's page, where window.parent is the page itself, so the copy it makes
+  // there reads parent === window and stays. Here the copy would read the stand-in parent and make another copy for
+  // ever. So a script made here holds its code back, and when it is put into this document's head or body it runs
+  // compiled through the stand-in (the loader hop's Function does the same): it sees the stand-in as its own window
+  // and stops. The element itself goes in empty, so it runs once, however it is put in.
+  const hopScripts = new WeakSet()
+  const hopCode = new WeakMap()
+  const runHopScript = el => {
+    const code = hopCode.get(el)?.() ?? ''
+    hopScripts.delete(el)
+    hopCode.delete(el)
+    try {
+      if (/^\s*['"]use strict['"]/.test(code)) new Function(code)()
+      else new Function('with (window.__th_st_home__ || window) {\n' + code + '\n}')()
+    } catch (error) {
+      console.error('[酒馆] 卡页面经替身 document 注入的脚本：', error) // i18n-ignore: for the card's scripts
+    }
+  }
+  const hopSink = el =>
+    new Proxy(el, {
+      get(t, key) {
+        if (key === 'appendChild' || key === 'append' || key === 'prepend' || key === 'insertBefore') {
+          const value = Reflect.get(t, key)
+          return (...args) => {
+            for (const node of key === 'insertBefore' ? args.slice(0, 2) : args) if (node && hopScripts.has(node)) runHopScript(node)
+            return Reflect.apply(value, t, args)
+          }
+        }
+        const value = Reflect.get(t, key)
+        return typeof value === 'function' ? value.bind(t) : value
+      },
+    })
   const fakeDocument = new Proxy(document, {
     get(target, key) {
       // The chat (#chat, .mes, .mes_text): this frame's own stand-in when it has one, else the one made for it.
@@ -3796,12 +3844,37 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets, makeMir
       if (key === 'querySelectorAll') return selector => (pageAsked(selector) ? chatOnPage().querySelectorAll(selector) : target.querySelectorAll(selector))
       if (key === 'getElementsByClassName') return names => (pageAsked(String(names).trim().split(/\s+/).map(name => `.${name}`).join('')) ? chatOnPage().getElementsByClassName(names) : target.getElementsByClassName(names))
       if (key === 'getElementById') return id => hostElement(`#${id}`) ?? (id === 'chat' && !target.getElementById('chat') ? chatOnPage().firstElementChild : target.getElementById(id))
+      if (key === 'createElement') {
+        return tag => {
+          const el = Reflect.apply(target.createElement, target, [tag])
+          if (String(tag).toLowerCase() !== 'script') return el
+          let code = ''
+          try {
+            Object.defineProperty(el, 'textContent', { configurable: true, get: () => code, set: value => { code = String(value ?? '') } })
+          } catch {
+            return el
+          }
+          hopScripts.add(el)
+          hopCode.set(el, () => code)
+          return el
+        }
+      }
+      if (key === 'head' || key === 'body') return hopSink(Reflect.get(target, key))
       const value = Reflect.get(target, key)
       return typeof value === 'function' ? value.bind(target) : value
     },
   })
   const fakeParent = new Proxy(window, {
     get(target, key) {
+      // Compiled through the stand-in parent: the loader hop ends here (window.__th_st_home__ above). A plain
+      // function, not an arrow: the cards say `new parent.Function(...)`.
+      if (key === 'Function') {
+        return function (...args) {
+          const body = String(args[args.length - 1] ?? '')
+          if (/^\s*['"]use strict['"]/.test(body)) return new Function(...args)
+          return new Function(...args.slice(0, -1), 'with (window.__th_st_home__ || window) {\n' + body + '\n}')
+        }
+      }
       if (key === 'document') return fakeDocument
       if (key === 'postMessage') return (...args) => host.postMessage(...args)
       // An event dispatched on "SillyTavern's window" (an opening page telling the card's galgame to open): heard here, and
@@ -3835,6 +3908,14 @@ function shimMain(ctx, makeFetch, olderLorebooks, indexedDb, makeAssets, makeMir
       return true
     },
   })
+  // The loader hop of the cards (「装到 SillyTavern 的页面上去」): `new parent.Function(...its own source...)`. Here the
+  // stand-in parent's Function is this frame's own, and `parent` of what it makes would be the stand-in again — a card
+  // installing itself that way would hop for ever, compiling its whole source at every hop. So what is compiled through
+  // the stand-in parent runs with `window`/`parent` meaning the stand-in itself: the hop ends here, as it ends on
+  // SillyTavern's own page (there `window.parent` of the page is the page).
+  try {
+    window.__th_st_home__ = fakeParent
+  } catch {}
   try {
     window.parent = fakeParent
   } catch {}
