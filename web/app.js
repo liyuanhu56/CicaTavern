@@ -5517,7 +5517,9 @@ function tailText(job) {
   if (job.watch && now - job.heardAt > LINK_QUIET_MS) return t`${since(job.heardAt)} 秒没有收到应用后台的消息：断在这台设备和应用之间，不是模型的问题`
   if (job.quiet) {
     const seconds = job.quiet.seconds + since(job.quiet.at)
-    return job.quiet.begun ? t`上游 ${model} 已经 ${seconds} 秒没有发来新内容，在等它（不是应用卡住）` : t`上游 ${model} 还没有开始回复，已经等了 ${seconds} 秒（不是应用卡住）`
+    // 已收 N 字: the reply so far, so a long quiet after much written reads differently from one before anything came.
+    const got = fmt(String(job.text ?? '').length)
+    return job.quiet.begun ? t`上游 ${model} 已经 ${seconds} 秒没有发来新内容（已收 ${got} 字），在等它（不是应用卡住）` : t`上游 ${model} 还没有开始回复，已经等了 ${seconds} 秒（不是应用卡住）`
   }
   // What comes is not shown: how much of it there is.
   const shown = streamingText(job.text).length
@@ -9371,8 +9373,12 @@ async function writeTurn(chat, endpoint, body, echoUserText, outcome, { prefix =
         showLiveSteps(live(), job)
       } else if (event.type === 'retrying') {
         // A busy provider (Vertex AI's 429), asked again after a wait; the note goes back when the answer comes.
+        // `stall`: the request never even started (a dead pipe, a silent relay); `empty`: it said it finished
+        // without writing anything. Either way the ask goes again on its own, nothing of an answer was shown.
         job.noteBefore = job.noteBefore ?? (job.note)
-        job.note = t`${event.provider} 繁忙，${Math.ceil(event.wait / 1000)} 秒后自动重试（第 ${event.attempt}/${event.of} 次）……`
+        job.note = event.stall ? t`${event.provider} 没有回音，自动重摇（第 ${event.attempt}/${event.of} 次）……`
+          : event.empty ? t`${event.provider} 回了个空的，自动重摇（第 ${event.attempt}/${event.of} 次）……`
+          : t`${event.provider} 繁忙，${Math.ceil(event.wait / 1000)} 秒后自动重试（第 ${event.attempt}/${event.of} 次）……`
         const note = live()?.querySelector('.live-note')
         if (note) note.textContent = job.note
       } else if (event.type === 'delta' || event.type === 'restart') {

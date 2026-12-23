@@ -1238,6 +1238,12 @@ export function createApp({ dataRoot, proxy, onShutdown, boot = null, idleExitMs
       if (event.type === 'start') tellPages({ kind: 'chat', id: chatId, running: true })
       res.write(`data: ${JSON.stringify(event)}\n\n`)
     }
+    // 本地链路的心跳: a comment line every few seconds while the turn runs. The page's 9 s quiet warning counts only
+    // data events, so it never blames this link again; the point is the phone's own network layer (a proxy, a
+    // battery-frozen socket) giving up on a silent stream before the model has said anything.
+    const beat = setInterval(() => res.write(': ping\n\n'), 4000)
+    beat.unref?.()
+    res.on('close', () => clearInterval(beat))
     const what = `${args.continueId ? msg`继续生成` : args.userNodeId ? msg`重新生成` : msg`生成回复`} · ${chatId}`
     try {
       const turn = await engine.runTurn(chatId, args, send, { keepCut: true })
@@ -1268,6 +1274,7 @@ export function createApp({ dataRoot, proxy, onShutdown, boot = null, idleExitMs
       }
       await diagnostics.note({ what, detail: error.status === 499 ? msg`已停止` : msg`出错 ${error.status ?? 500}` }).catch(() => {})
     }
+    clearInterval(beat)
     res.end()
   }
 
@@ -1308,6 +1315,8 @@ export function createApp({ dataRoot, proxy, onShutdown, boot = null, idleExitMs
   async function noteTurn(what, chat, node) {
     if (!node) return
     const usage = node.usage ?? {}
+    // 重摇 (自动重试): a turn the app asked again for on its own (no reply, or one that never started) — how many times.
+    if (node.api?.rolls) await diagnostics.note({ what, detail: msg`上游没有回音（或回了空的），自动重摇了 ${node.api.rolls} 次才写完` })
     const seconds = node.timing?.totalMs ? `${(node.timing.totalMs / 1000).toFixed(1)} s` : ''
     const tokens = msg`输入 ${(usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0)}（缓存 ${usage.cacheRead ?? 0}） · 输出 ${usage.output ?? 0}`
     await diagnostics.note({ what, detail: [node.model, seconds, tokens].filter(Boolean).join(' · ') })

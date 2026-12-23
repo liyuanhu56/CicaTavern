@@ -1337,7 +1337,7 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
     // Cut off: at the output limit, or (联网 on Anthropic) still paused mid-search after being carried on a few times.
     const cut = result.truncated ? true : result.stopReason === 'pause_turn' ? 'paused' : null
     // searchDropped: Gemini's functions took the place of its Google Search this time (providers.mjs), kept for the 详情.
-    const api = { provider: target.provider.id, model: result.model ?? target.modelId, ...(cut ? { truncated: cut } : {}), ...(cut === true && result.cap ? { cap: result.cap } : {}), ...(result.searchDropped ? { searchDropped: true } : {}) }
+    const api = { provider: target.provider.id, model: result.model ?? target.modelId, ...(cut ? { truncated: cut } : {}), ...(cut === true && result.cap ? { cap: result.cap } : {}), ...(result.searchDropped ? { searchDropped: true } : {}), ...(result.rolls ? { rolls: result.rolls } : {}) }
     const reasoning = onReasoning ? String(result.reasoning ?? '').trim() : ''
     return { reply: result.text, ...(result.raw !== undefined ? { raw: result.raw } : {}), model: target.model, tokens, sdk: null, api, end: { stop: result.stopReason ?? null, ended: result.ended !== false }, search: result.search ?? null, ...(reasoning ? { reasoning } : {}), ...(result.calls ? { calls: result.calls } : {}), ...(result.thought ? { thought: result.thought } : {}), ...(request.tools && Array.isArray(result.content) ? { blocks: result.content } : {}) }
   }
@@ -1729,13 +1729,33 @@ export function createEngine(store, isolation, ledger = null, { subscription = n
           })
           // The turn's request and what its tools and lookups bring: the first pass (a rescue's 'retry' does it again).
           const firstPass = async () => {
-          outcome = await asked().catch(error => {
-            // One that refuses a 预填 (the newer Claude models, DeepSeek's reasoner): as text, as before, from now on.
-            if (!asPrefill || (error.status !== 400 && error.providerStatus !== 400) || error.contextFull || !PREFILL_REFUSED.test(error.message ?? '')) throw error
-            refusesPrefill.add(prefillKey)
-            asPrefill = false
-            return asked()
-          })
+          // 没有回音就重摇 (自动重试): a stream that died before its first word (a dead pipe, a relay that took the
+          // turn and went quiet — billed there, silent here), or a reply that finished without writing anything
+          // (generateApi throws it with `empty`). Nothing of an answer was shown, so asking again repeats nothing;
+          // twice at most, and the page says so meanwhile. One that stopped partway is not rolled: what it wrote
+          // stands (the turn ends as 写到中途断了), and one that was filtered is the model's own answer.
+          const deadTurn = error => /^(ECONNRESET|EPIPE|ETIMEDOUT|EFIRSTBYTE)$/.test(String(error?.code ?? '')) || /请求超时|上游一直没有回音|socket hang up/i.test(String(error?.message ?? ''))
+          const emptyTurn = error => error?.empty === true && !error.filtered
+          let rolls = 0
+          for (;;) {
+            try {
+              outcome = await asked().catch(error => {
+                // One that refuses a 预填 (the newer Claude models, DeepSeek's reasoner): as text, as before, from now on.
+                if (!asPrefill || (error.status !== 400 && error.providerStatus !== 400) || error.contextFull || !PREFILL_REFUSED.test(error.message ?? '')) throw error
+                refusesPrefill.add(prefillKey)
+                asPrefill = false
+                return asked()
+              })
+              break
+            } catch (error) {
+              const rollable = (deadTurn(error) || emptyTurn(error)) && !shown && !thought
+              if (!rollable || rolls >= 2 || abortController.signal.aborted) throw error
+              rolls++
+              onRetry({ attempt: rolls, of: 3, wait: 1000, ...(emptyTurn(error) ? { empty: true } : { stall: true }) })
+              await new Promise(resolve => setTimeout(resolve, 1000))
+            }
+          }
+          if (rolls) outcome = { ...outcome, rolls }
           const times = new Map()
           let askAt = ASK_TOKENS
           for (let wanted = requestOf(outcome); wanted; wanted = requestOf(outcome)) {

@@ -43,6 +43,12 @@ const ANTHROPIC_VERSION = '2023-06-01'
 // needs the room), and what goes when the model turns that down without saying how much it takes.
 const ANTHROPIC_DEFAULT_MAX = 32000
 const TIMEOUT_MS = 10 * 60 * 1000
+// A streamed answer must start (45 s to the headers) and keep talking (60 s between chunks): a relay that
+// took the turn, billed it, and then goes quiet does not get to hold the reply for its whole 超时. The app
+// asks again on its own (nothing of the answer was consumed, so asking again repeats nothing).
+const FIRST_BYTE_MS = 45 * 1000
+const STREAM_IDLE_MS = 60 * 1000
+const FIRST_BYTE_RETRIES = 2
 // 超时 in a provider's 高级: how long a request may go without a byte, in seconds (0 = TIMEOUT_MS).
 export const TIMEOUT_RANGE = Object.freeze({ min: 10, max: 3600 })
 /** How long a request to `provider` waits without a byte arriving, in milliseconds. */
@@ -509,7 +515,10 @@ export function agentFor(url, proxy) {
   const key = `${url.protocol}${proxy}`
   if (!agents.has(key)) {
     const Agent = url.protocol === 'https:' ? https.Agent : http.Agent
-    agents.set(key, new Agent({ keepAlive: true, proxyEnv: { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY } }))
+    // No keep-alive on purpose: a phone's network path drops idle connections silently (NAT, the relay itself), and a
+    // request written into such a dead socket hangs until the timeout with no answer at all. A fresh connection each
+    // time fails fast instead (a new handshake costs a fraction of a second next to a whole turn).
+    agents.set(key, new Agent({ keepAlive: false, proxyEnv: { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY } }))
   }
   return agents.get(key)
 }
@@ -572,8 +581,14 @@ function send(target, { method = 'GET', headers, body, rawBody, signal, proxy, t
   })
 }
 
-/** `timeout`: how long the socket may stay quiet, in milliseconds (a provider's own 超时, timeoutOf). */
-function sendPayload(lib, url, { method, headers, payload, signal, proxy, timeout = TIMEOUT_MS }) {
+/**
+ * `timeout`: how long the socket may stay quiet, in milliseconds (a provider's own 超时, timeoutOf).
+ * `firstByteMs`: how long to wait for the response headers at all — a request written into a dead pipe waits
+ * forever otherwise; destroyed with EFIRSTBYTE, and nothing of the answer was consumed, so it can be asked again.
+ * `streamIdleMs`: from the headers on, how long the answer may send nothing (the same dead relay, mid-answer);
+ * ends like the socket's own 超时, with what was written kept.
+ */
+function sendPayload(lib, url, { method, headers, payload, signal, proxy, timeout = TIMEOUT_MS, firstByteMs = 0, streamIdleMs = 0 }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(abortError(signal))
     const req = lib.request(url, {
@@ -593,24 +608,38 @@ function sendPayload(lib, url, { method, headers, payload, signal, proxy, timeou
     const onAbort = () => req.destroy(Object.assign(abortError(signal), { reached }))
     let response = null
     signal?.addEventListener('abort', onAbort, { once: true })
+    let firstTimer = null
+    const clearFirstTimer = () => { if (firstTimer) { clearTimeout(firstTimer); firstTimer = null } }
     req.on('response', res => {
       reached = true
       response = res
+      clearFirstTimer()
+      // From here the answer's own idle limit stands (a provider's 超时 may be its 超时 too, or looser than a
+      // healthy gap): a relay that stops mid-answer is told goodbye sooner, with what was written kept.
+      if (streamIdleMs > 0) req.setTimeout(Math.min(timeout, streamIdleMs))
       res.on('close', () => signal?.removeEventListener('abort', onAbort))
       resolve(res)
     })
     req.on('timeout', () => {
       // `gaveUp`: this app ended it, after its 超时 of silence. An answer under way ends with that, not with the "aborted"
       // Node makes of any connection gone.
-      const error = Object.assign(new Error(msg`请求超时`), { code: 'ETIMEDOUT', reached, gaveUp: timeout })
+      const error = Object.assign(new Error(msg`请求超时`), { code: 'ETIMEDOUT', reached, gaveUp: firstTimer ? timeout : streamIdleMs })
       response?.destroy(error)
       req.destroy(error)
     })
     req.on('error', error => {
+      clearFirstTimer()
       signal?.removeEventListener('abort', onAbort)
       reject(error)
     })
     req.end(payload)
+    if (firstByteMs > 0) {
+      firstTimer = setTimeout(() => {
+        firstTimer = null
+        req.destroy(Object.assign(new Error(msg`上游一直没有回音`), { code: 'EFIRSTBYTE', reached, gaveUp: firstByteMs }))
+      }, Math.min(firstByteMs, timeout))
+      firstTimer.unref?.()
+    }
   })
 }
 
@@ -876,14 +905,28 @@ export async function complete(provider, modelId, original, { proxy = null } = {
     const req = capped(short && THINKERS.has(spot) ? { ...request, maxTokens: request.maxTokens + THINKING_ROOM, softCap: true } : request)
     const post = async (options, body = req) => {
       for (let retry = 0; ; retry++) {
-        const res = await send(protocol.path(provider, modelId), {
-          method: 'POST',
-          headers: await headersFor(provider, { accept: streams(provider) ? 'text/event-stream' : 'application/json' }, { proxy, signal: request.signal }),
-          body: requestBody(provider, modelId, body, { withReasoning: reasoning, thoughts, ...options }),
-          signal: request.signal,
-          proxy: provider.proxy === 'direct' ? null : proxy,
-          timeout: timeoutOf(provider),
-        })
+        let res
+        try {
+          res = await send(protocol.path(provider, modelId), {
+            method: 'POST',
+            headers: await headersFor(provider, { accept: streams(provider) ? 'text/event-stream' : 'application/json' }, { proxy, signal: request.signal }),
+            body: requestBody(provider, modelId, body, { withReasoning: reasoning, thoughts, ...options }),
+            signal: request.signal,
+            proxy: provider.proxy === 'direct' ? null : proxy,
+            timeout: timeoutOf(provider),
+            // A streamed answer that never even starts (a dead pipe, a relay gone quiet): the socket's own
+            // 超时 is far too patient for that, so a streamed chat goes with the shorter ones above.
+            ...(streams(provider) ? { firstByteMs: FIRST_BYTE_MS, streamIdleMs: STREAM_IDLE_MS } : {}),
+          })
+        } catch (error) {
+          // Nothing of the answer was consumed, so asking again repeats nothing. Twice at most; the page says
+          // so meanwhile (engine.mjs onRetry).
+          if (error.code !== 'EFIRSTBYTE' || retry >= FIRST_BYTE_RETRIES || request.signal?.aborted) throw error
+          const wait = 800
+          request.onRetry?.({ attempt: retry + 1, of: FIRST_BYTE_RETRIES + 1, wait, stall: true })
+          await pause(wait, request.signal)
+          continue
+        }
         // Vertex AI's shared capacity full at that moment (429 Resource exhausted): Google's advice is to wait and
         // ask again, a little longer each time. Nothing of the answer has come yet, so asking again repeats nothing.
         if (res.statusCode !== 429 || !isVertex(provider)) return res
