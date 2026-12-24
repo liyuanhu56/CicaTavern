@@ -176,6 +176,7 @@ export default {
   "没有可以撤销的修改": "There's no applied change to undo",
   "采用之后又在别处改过，不能撤销了": "It was changed elsewhere after the change went in, so it can't be undone",
   "模型名不对：{0}": "That model name isn't valid: {0}",
+  "模型繁忙，稍后重试。（{0}）": "The model is busy; try again later. ({0})",
   "这张卡没有描述，名册里也没有长相：先在「配图与朗读 → 角色名册」里写长相": "This card has no description and the character roster has no looks for it: write the looks in Pictures & voice → Character roster first",
   "名册里没有{0}的长相，这次由 {1} 从卡里读出来画。": "The character roster has no looks for {0}, so {1} read them from the card this time.",
   "名册里没有{0}的长相，这次照着描述画；在「角色名册」里写好长相会更准。": "The character roster has no looks for {0}, so this was drawn from the description; writing the looks in the character roster gives a closer likeness.",

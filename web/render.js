@@ -319,6 +319,12 @@ export function markdownHtml(text) {
   return out.join('')
 }
 
+// A page's own text can hold ``` where its script does (a guide string that shows the model an example block): the
+// first closing fence would then leave a <script> still open, and the frame's browser reads the rest of the page as
+// script text and shows nothing. The browser ends a script at the first </script> there is, so the closers to take
+// are the ones that bring the script tags back in balance.
+const scriptBalance = body => (body.match(/<script\b/gi) ?? []).length - (body.match(/<\/script>/gi) ?? []).length
+
 /** Split display text into story text, HTML (for frames) and plain code. */
 export function segments(text) {
   const out = []
@@ -329,11 +335,32 @@ export function segments(text) {
   // Text not yet split: a code block inside a block still open (a card's <details> folding its update block) stays
   // inside it, as the folded block's code, the way SillyTavern's Markdown shows it.
   let pending = ''
-  for (const match of text.matchAll(FENCE)) {
+  // A manual walk (not matchAll): a stretched fence moves the scan past itself, so the fences a page took in are
+  // never read as ones of their own.
+  const fence = new RegExp(FENCE.source, FENCE.flags)
+  for (let match; (match = fence.exec(text));) {
     const before = text.slice(last, match.index)
-    const [, , lang, body] = match
-    last = match.index + match[0].length
+    const [, marks, lang, page] = match
+    let body = page
+    let end = match.index + match[0].length
     const html = HTML_LIKE.test(body) || /^html?$/i.test(lang)
+    if (html && scriptBalance(body) > 0) {
+      // The opening line (```html…) sits between the marks and the body; the closer is the marks again.
+      const head = match[0].length - 2 * marks.length - body.length
+      const closer = new RegExp(`${marks}(?!\`)`, 'g')
+      closer.lastIndex = end
+      for (let found; (found = closer.exec(text));) {
+        end = found.index + marks.length
+        const stretched = text.slice(match.index + marks.length + head, found.index)
+        if (scriptBalance(stretched) <= 0) {
+          body = stretched
+          break
+        }
+      }
+      // The page takes the fences it stretched over in: the scan goes on past them.
+      fence.lastIndex = end
+    }
+    last = end
     if (!html && openBlocks(pending + before) > 0) {
       pending += `${before}<pre><code>${escaped(body.replace(/\n$/, ''))}</code></pre>`
       continue
@@ -346,7 +373,7 @@ export function segments(text) {
   return mergeInvisible(out)
 }
 
-const invisible = body => !body.replace(/<(style|script)\b[\s\S]*?<\/\1>|<link\b[^>]*>/gi, '').trim()
+const invisible = body => !body.replace(/<(style|script)\b[\s\S]*?<\/\1>|<link\b[^>]*>/gi, '').trim() && !/<script\b/i.test(body)
 
 /**
  * A chunk holding only <style>/<script> (regex replacements often put the
