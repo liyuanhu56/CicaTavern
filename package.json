@@ -19,6 +19,7 @@
   "dependencies": {
     "quickjs-emscripten": "^0.32.0",
     "yaml": "^2.9.0",
+    "opencc-js": "^1.4.2",
     "onnxruntime-web": "^1.31.1",
     "opencc-js": "^1.4.2"
   },
