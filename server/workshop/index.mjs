@@ -23,13 +23,16 @@ import { pipeline } from 'node:stream/promises'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { agentFor } from '../providers.mjs'
 import { keptAgent, staleReuse } from './agents.mjs'
+import { tuned } from '../update/content/tune.mjs'
 import { httpError, readJsonFile, writeJson } from '../store.mjs'
 import { msg } from '../i18n.mjs'
 import { compareVersions } from '../update/release.mjs'
-import { REASK_ON_UPGRADE, asksMore, moreThan, scanCard, scanPromptCode, unionScripts } from './scan.mjs'
-import { cleanPluginFile, scanPlugin } from '../plugins.mjs'
+import { scanCard, scanPromptCode, unionScripts } from './scan.mjs'
+import { abilityPlan, cleanPluginFile } from '../plugins.mjs'
+import { addedBy, upgradeDiff } from '../../web/shared/abilities.js'
 import { cardFileOfPackFile, checkCicapack } from './publish.mjs'
 import { diskFile, hashFile } from './zip-source.mjs'
+import { deltaTo } from './delta.mjs'
 import { applyMod, createLayers, modAsCard, readModFile } from './mods.mjs'
 import { parseCardFile, writeCardPng } from '../cards.mjs'
 import { createPrintBook } from './print-book.mjs'
@@ -154,12 +157,12 @@ function get(href, { proxy, max, signal = null, headersTimeoutMs = HEADERS_TIMEO
       })
       res.on('end', () => finish(true, { status: res.statusCode, bytes: Buffer.concat(chunks) }))
       res.on('error', error => finish(false, error))
-      res.on('close', () => finish(false, new Error(msg`连接断了`)))
+      res.on('close', () => finish(false, Object.assign(new Error(msg`连接断了`), { network: true })))
     })
-    const waiting = setTimeout(() => stop(new Error(msg`网络超时`)), headersTimeoutMs)
-    const total = setTimeout(() => stop(new Error(msg`网络超时`)), Math.max(0, startedAt + totalMs - Date.now()))
+    const waiting = setTimeout(() => stop(Object.assign(new Error(msg`网络超时`), { network: true })), headersTimeoutMs)
+    const total = setTimeout(() => stop(Object.assign(new Error(msg`网络超时`), { network: true })), Math.max(0, startedAt + totalMs - Date.now()))
     signal?.addEventListener('abort', onAbort, { once: true })
-    req.on('timeout', () => stop(new Error(msg`网络超时`)))
+    req.on('timeout', () => stop(Object.assign(new Error(msg`网络超时`), { network: true })))
     req.on('error', error => {
       // A kept connection the server had just closed: once more on a new one.
       if (!res && !retried && !settled && staleReuse(req, error)) {
@@ -204,9 +207,9 @@ function openGet(href, { proxy, headers = {}, signal = null, headersTimeoutMs = 
       }
       resolve(res)
     })
-    waiting = setTimeout(() => req.destroy(new Error(msg`网络超时`)), headersTimeoutMs)
+    waiting = setTimeout(() => req.destroy(Object.assign(new Error(msg`网络超时`), { network: true })), headersTimeoutMs)
     signal?.addEventListener('abort', onAbort, { once: true })
-    req.on('timeout', () => req.destroy(new Error(msg`网络超时`)))
+    req.on('timeout', () => req.destroy(Object.assign(new Error(msg`网络超时`), { network: true })))
     req.on('error', error => {
       settle()
       reject(error)
@@ -220,6 +223,8 @@ async function freeSpaceOf(dir) {
   return Number(info.bavail) * Number(info.bsize)
 }
 
+/** How many ended installs and updates the 下载列表 keeps. */
+const TASKS_KEPT = 30
 /** How many times a big download is tried at one address (taken up again where it stopped when the server can). */
 const DOWNLOAD_TRIES = 3
 /**
@@ -254,7 +259,7 @@ export async function downloadTo(urls, dest, { sha, max, size = null, proxy = nu
   const part = `${dest}.part`
   // A listing that gives no size (or 0) is taken as not saying: the most the file may weigh.
   const cap = Number.isFinite(size) && size > 0 ? Math.min(max, size) : max
-  const reasons = []
+  const reasons = [], failures = []
   // One stop for 取消 and the deadline, from before the first request to the end.
   const stop = new AbortController()
   const cancel = () => stop.abort(cancelledError())
@@ -313,7 +318,7 @@ export async function downloadTo(urls, dest, { sha, max, size = null, proxy = nu
           }
           const resumed = have > 0 && res.statusCode === 206 && String(res.headers['content-range'] ?? '').startsWith(`bytes ${have}-`)
           resumedNow = resumed
-          if (!resumed && res.statusCode !== 200) throw Object.assign(new Error(`HTTP ${res.statusCode}`), { final: res.statusCode >= 400 && res.statusCode < 500 })
+          if (!resumed && res.statusCode !== 200) throw Object.assign(new Error(`HTTP ${res.statusCode}`), { httpStatus: res.statusCode, final: res.statusCode >= 400 && res.statusCode < 500 })
           if (!resumed) {
             const etag = String(res.headers.etag ?? '')
             validator = etag && !etag.startsWith('W/') ? etag : String(res.headers['last-modified'] ?? '')
@@ -388,6 +393,7 @@ export async function downloadTo(urls, dest, { sha, max, size = null, proxy = nu
       }
       // What came is kept for the next address (it asks for the rest), unless what came was wrong.
       if (lastError?.badContent) await rm(part, { force: true }).catch(() => {})
+      failures.push(lastError)
       reasons.push(`${hostOf(url)}：${lastError?.message ?? ''}`)
     }
     // Every address tried: the run is over, and what it wrote goes.
@@ -399,8 +405,82 @@ export async function downloadTo(urls, dest, { sha, max, size = null, proxy = nu
     clearTimeout(late)
     signal?.removeEventListener('abort', cancel)
   }
-  throw new Error(reasons.join('；') || msg`现在连不上工坊`)
+  throw Object.assign(new Error(reasons.join('；') || msg`现在连不上工坊`), { failures })
 }
+
+/**
+ * Parts of the one file of `size` bytes at `urls`, for an update by its changed parts (delta.mjs): { fetchRange(from,
+ * to), stopped, close }. A part cut off or too slow is taken up where it stopped, DOWNLOAD_TRIES times at each address,
+ * the one that answered last first; a server that does not give exactly the part asked for is passed over. `signal` and
+ * `deadline` as downloadTo's, and so is the most fetched in all.
+ */
+export function rangesOf(urls, { size, proxy = null, signal = null, deadline = Infinity, retryMs = 1000, minRate = MIN_RATE, rateWindowMs = RATE_WINDOW_MS, headersTimeoutMs = HEADERS_TIMEOUT_MS } = {}) {
+  const stop = new AbortController()
+  const cancel = () => stop.abort(cancelledError())
+  if (signal?.aborted) cancel()
+  signal?.addEventListener('abort', cancel, { once: true })
+  const late = Number.isFinite(deadline) ? setTimeout(() => stop.abort(lateError()), Math.max(0, deadline - Date.now())) : null
+  const stopped = () => (stop.signal.aborted ? stop.signal.reason : null)
+  let first = 0
+  let fetched = 0
+  async function* fetchRange(from, to) {
+    let at = from
+    let lastError = null
+    for (let i = 0; i < urls.length; i++) {
+      const which = (first + i) % urls.length
+      for (let left = DOWNLOAD_TRIES; left > 0; left--) {
+        if (lastError) await new Promise(resolve => setTimeout(resolve, retryMs))
+        if (stopped()) throw stopped()
+        const before = at
+        let res = null
+        let timer = null
+        const onStop = () => res?.destroy(stop.signal.reason)
+        try {
+          res = await openGet(urls[which], { proxy, signal: stop.signal, headersTimeoutMs, headers: { range: `bytes=${at}-${to - 1}` } })
+          if (stopped()) throw stopped()
+          stop.signal.addEventListener('abort', onStop, { once: true })
+          if (res.statusCode !== 206 || String(res.headers['content-range'] ?? '') !== `bytes ${at}-${to - 1}/${size}`) throw Object.assign(new Error(`HTTP ${res.statusCode}`), { final: true })
+          let seen = at
+          timer = setInterval(() => {
+            if (at - seen < (minRate * rateWindowMs) / 1000) res.destroy(new Error(msg`下载太慢，停了下来`))
+            seen = at
+          }, rateWindowMs)
+          for await (const chunk of res) {
+            fetched += chunk.length
+            if (at + chunk.length > to || fetched > BUDGET_TIMES * size) throw Object.assign(new Error(msg`文件比清单里写的大`), { final: true })
+            at += chunk.length
+            yield chunk
+          }
+          if (at === to) {
+            first = which
+            return
+          }
+          throw new Error('cut off')
+        } catch (error) {
+          if (stopped()) throw stopped()
+          lastError = error
+          if (error.final) break
+          if (at - before >= PROGRESS_BYTES) left++
+        } finally {
+          clearInterval(timer)
+          stop.signal.removeEventListener('abort', onStop)
+          res?.destroy()
+        }
+      }
+    }
+    throw lastError ?? new Error('no address')
+  }
+  return {
+    fetchRange, stopped,
+    close: () => {
+      clearTimeout(late)
+      signal?.removeEventListener('abort', cancel)
+    },
+  }
+}
+
+/** A try that never got through to the server. */
+const notReached = error => Boolean(error?.network || /^(?:EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EPIPE)$/.test(error?.code))
 
 const errorText = error => String(error?.code ?? error?.cause?.code ?? error?.message ?? error).slice(0, 120)
 const hostOf = href => {
@@ -434,6 +514,7 @@ function pictureType(bytes) {
  * @param proxy - the app's proxy right now, or null.
  * @param adult - the official 成人源 (its key; addresses only where a test gives them).
  * @param adultAddresses - () → where the 成人源 is, asked of the backend once the player has confirmed being an adult.
+ * @param tune - () → the parameters of this run (server/update/content/tune.mjs).
  * @param adultOffered - whether this platform offers the 成人源 at all (plans/19 十.7).
  * @param report - (ids) → the anonymous 安装计数, sent after an install (unless the player turned it off).
  * @param stats - (kind: 'normal' | 'adult') → the backend's stats.json, or null.
@@ -441,13 +522,32 @@ function pictureType(bytes) {
 // Opening the workshop window reads the sources again once the last read is older than this (the player chose 1 hour).
 export const OPEN_REFRESH_MS = 60 * 60 * 1000
 
-export function createWorkshop({ store, local, version, edition = 'personal', sources: base = [OFFICIAL], adult = OFFICIAL_ADULT, adultAddresses = async () => null, adultOffered = true, abyssAvailable = ABYSS_OPEN, report = async () => {}, stats = async () => null, proxy = () => null, now = () => Date.now(), signatureRetryMs = SIGNATURE_RETRY_MS, freeSpace = freeSpaceOf, downloadRetryMs = 1000, downloadLimits = { minRate: MIN_RATE, rateWindowMs: RATE_WINDOW_MS }, smallLimits = {} }) {
+export function createWorkshop({ store, local, version, edition = 'personal', sources: base = [OFFICIAL], adult = OFFICIAL_ADULT, adultAddresses = async () => null, tune = tuned, adultOffered = true, abyssAvailable = ABYSS_OPEN, report = async () => {}, stats = async () => null, proxy = () => null, now = () => Date.now(), signatureRetryMs = SIGNATURE_RETRY_MS, freeSpace = freeSpaceOf, downloadRetryMs = 1000, downloadLimits = { minRate: MIN_RATE, rateWindowMs: RATE_WINDOW_MS }, smallLimits = {} }) {
   // The sources read now: the official one(s) given, the 成人源 once turned on, the third-party ones added (第九节).
   // One array, changed in place whenever the player's settings are read.
   const sources = [...base]
+  // Use the same address pairs at opt-in and on explicit repair. Never retain a
+  // files URL by itself, or feed malformed preferences to the download queue.
+  function adultPairs(list) {
+    const pairs = new Map()
+    const valid = value => {
+      if (typeof value !== 'string') return false
+      try {
+        const url = new URL(value)
+        return url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackUrl(value))
+      } catch { return false }
+    }
+    for (const address of Array.isArray(list) ? list : []) {
+      if (!valid(address?.base) || (address.files != null && !valid(address.files))) continue
+      const { base, files } = address
+      pairs.set(JSON.stringify([base, files]), { name: String(address.name ?? '').slice(0, 40), base, ...(files ? { files } : {}) })
+      if (pairs.size === 4) break
+    }
+    return [...pairs.values()]
+  }
   const syncSources = prefs => {
     const adultOn = prefs.adult === true && adultOffered
-    const adultSource = adultOn ? { ...adult, addresses: adult.addresses?.length ? adult.addresses : prefs.adultAddresses ?? [] } : null
+    const adultSource = adultOn ? { ...adult, addresses: adult.addresses?.length ? adult.addresses : adultPairs(prefs.adultAddresses) } : null
     const third = (prefs.thirdParty ?? []).map(one => ({ id: thirdPartyId(one.print), keys: [one.publicKey], addresses: [{ name: one.name || hostOf(one.base), base: one.base }], ratings: one.ratings, thirdParty: true, label: one.name }))
     sources.splice(0, sources.length, ...base, ...(adultSource ? [adultSource] : []), ...third)
   }
@@ -475,9 +575,10 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
   }
   // `ticket`: the page's name for the request (install, update), carried to its downloads so it finds every one of
   // them, a dependency's too (downloads()).
-  const holding = (work, ticket = '') => {
+  // `since`: when it was asked for, which for one in the queue is before its turn (askAddresses).
+  const holding = (work, ticket = '', since = now()) => {
     // Its own stop too: 取消 of one of its downloads stops its small fetches as well (checked).
-    const mine = Object.assign([], { ticket, controller: new AbortController() })
+    const mine = Object.assign([], { ticket, since, controller: new AbortController() })
     return held.run(mine, async () => {
       try {
         return await work()
@@ -490,10 +591,83 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
       }
     })
   }
+  // When the player asked, for the many of one 全部更新.
+  const asked = new AsyncLocalStorage()
   const oneAtATime = (work, ticket = '') => {
-    const next = queue.catch(() => {}).then(() => holding(work, ticket))
+    const since = asked.getStore() ?? now()
+    const next = queue.catch(() => {}).then(() => holding(work, ticket, since))
     queue = next
     return next
+  }
+
+  // 下载列表 (the user, 2026-12-19): every install, update and 退回 asked for since the app started, by its ticket, for the
+  // page to show however it left and came back. An ended one stays till it is cleared (the last TASKS_KEPT of them).
+  const jobs = new Map()
+  const jobStops = new Map()
+  const jobActive = job => ['waiting', 'working'].includes(job.state)
+  /**
+   * `work(key)` (one of oneAtATime's, under the ticket `key`) kept on the list while it waits, runs and after. It may be
+   * stopped while it waits its turn (cancelTask): answered at once, and it does nothing when its turn comes. One that
+   * has a question for the player leaves the list, and comes back as the same one when asked again with the answer.
+   */
+  function tracked(kind, itemId, ticket, work) {
+    const key = /^[\w-]{1,40}$/.test(ticket) && !(jobs.has(ticket) && jobActive(jobs.get(ticket))) ? ticket : randomBytes(8).toString('hex')
+    const job = { ticket: key, itemId, kind, name: '', state: 'waiting', error: '', at: new Date(now()).toISOString(), ended: null }
+    jobs.delete(key)
+    // Asked for again: how it ended before says nothing any more.
+    for (const one of [...jobs.values()]) if (one.itemId === itemId && !jobActive(one)) jobs.delete(one.ticket)
+    jobs.set(key, job)
+    const stop = new AbortController()
+    jobStops.set(key, stop)
+    const stopped = () => failure(409, msg`已取消下载`, { cancelled: true })
+    const begin = async () => {
+      if (stop.signal.aborted) throw stopped()
+      job.state = 'working'
+      // Named once it is known to be one the player may see (an id of a closed 分区 says nothing of itself).
+      job.name = (await seenItem(itemId).catch(() => null))?.item.name ?? ''
+    }
+    const end = (state, error = '') => {
+      Object.assign(job, { state, error, ended: new Date(now()).toISOString() })
+      const ended = [...jobs.values()].filter(one => !jobActive(one))
+      for (const one of ended.slice(0, Math.max(0, ended.length - TASKS_KEPT))) jobs.delete(one.ticket)
+    }
+    return Promise.race([
+      work(key, begin),
+      new Promise((_, reject) => stop.signal.addEventListener('abort', () => reject(stopped()), { once: true })),
+    ]).then(done => {
+      end('done')
+      return done
+    }, error => {
+      if (error.needsChoice || error.needsConfirm || error.status === 404) jobs.delete(key)
+      else if (error.cancelled) end('cancelled')
+      else end('failed', error.message)
+      throw error
+    }).finally(() => jobStops.delete(key))
+  }
+  /** The list, oldest first: each with the file it is fetching now (`part`) and whether 取消 can still stop it. */
+  function tasks() {
+    const parts = [...downloading.values()]
+    return [...jobs.values()].map(job => {
+      const part = job.state === 'working' ? parts.find(one => one.ticket === job.ticket) ?? null : null
+      return {
+        ...job, state: part ? (part.waiting ? 'waiting' : 'downloading') : job.state, cancellable: job.state === 'waiting' || Boolean(part),
+        ...(part ? { part: { id: part.id, itemId: part.itemId, name: part.name, received: part.received, total: part.total, whole: part.whole ?? 0 } } : {}),
+      }
+    })
+  }
+  function cancelTask(ticket) {
+    const job = jobs.get(ticket)
+    if (!job || !jobActive(job)) throw failure(404, msg`这个下载已经结束了`)
+    if (job.state === 'waiting') {
+      jobStops.get(ticket)?.abort()
+      return { ok: true }
+    }
+    const part = [...downloading.values()].find(one => one.ticket === ticket)
+    if (!part) throw failure(409, msg`已经下载完、正在装了，停不下来；装好后可以撤销或删除`)
+    return cancelDownload(part.id)
+  }
+  function clearTasks(ticket = null) {
+    for (const job of [...jobs.values()]) if (!jobActive(job) && (!ticket || job.ticket === ticket)) jobs.delete(job.ticket)
   }
 
   // checkAtStart: 启动时检查下架 (隐私与网络), the only connection the workshop makes without being opened.
@@ -707,21 +881,23 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
     const cached = path.join(cacheOf(source.id), folder, `${hash}${ext}`)
     const kept = await readFile(cached).catch(() => null)
     if (kept && sha256(kept) === hash) return kept
-    const reasons = []
+    if (typeof urls === 'function') urls = await urls()
+    const reasons = [], failures = []
     for (const url of urls) {
       try {
         // Within a task (an install, an update): stopped with it (取消).
         const res = await get(url, { proxy: proxy(), max, signal: held.getStore()?.controller.signal ?? null, ...smallLimits })
-        if (res.status !== 200) throw new Error(`HTTP ${res.status}`)
-        if (sha256(res.bytes) !== hash) throw new Error(msg`指纹对不上，文件可能被人改过`)
+        if (res.status !== 200) throw Object.assign(new Error(`HTTP ${res.status}`), { httpStatus: res.status })
+        if (sha256(res.bytes) !== hash) throw Object.assign(new Error(msg`指纹对不上，文件可能被人改过`), { badContent: true })
         await mkdir(path.dirname(cached), { recursive: true })
         await writeFile(cached, res.bytes)
         return res.bytes
       } catch (error) {
+        failures.push(error)
         reasons.push(`${hostOf(url)}：${error.message}`)
       }
     }
-    throw new Error(reasons.join('；') || msg`现在连不上工坊`)
+    throw Object.assign(new Error(reasons.join('；') || msg`现在连不上工坊`), { failures })
   }
 
   /** A file of the source's own (a shard, the 下架表), from each address in turn. */
@@ -816,6 +992,7 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
     const note = patch => savePrefs(prefs => ({ sources: { ...prefs.sources, [source.id]: { ...(prefs.sources[source.id] ?? {}), ...patch } } }))
     // No key (the official one before it opens), or nowhere to read it from (the 成人源 the backend could not place).
     if (!source.keys?.length || !source.addresses?.length) {
+      if (source.id === OFFICIAL_ADULT.id && loaded.get(source.id)?.header) return
       loaded.set(source.id, { closed: true })
       return
     }
@@ -848,20 +1025,88 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
       const message = signature && kept && now() - since < LISTING_SETTLE_MS
         ? reasons.map(reason => `${reason.name}：${reason.code === 'signature' ? msg`清单正在更新，稍后再试` : reason.message}`).join('；')
         : error.message
-      loaded.set(source.id, kept ? { ...kept, error: message } : { error: message, reasons })
+      const unreached = reasons.length > 0 && reasons.every(reason => reason.code === 'network')
+      loaded.set(source.id, kept ? { ...kept, error: message, unreached } : { error: message, reasons, unreached })
       await note({ checkedAt: now(), error: message, ...(signature ? { mismatchSince: since } : {}) })
     }
   }
 
+  // Where the 成人源 is, asked of the backend: one ask at a time, whoever waits for it. After one that failed, the same
+  // install or update (全部更新 among them) does not ask again till the cooldown is over; what the player asked for after
+  // it is their own try again.
+  let asking = null
+  let askFailed = null
+  async function askAddresses() {
+    const since = held.getStore()?.since ?? Infinity
+    if (askFailed !== null && since <= askFailed && now() - askFailed < tune()['workshop.addressRefreshCooldownSec'] * 1000) return []
+    asking ??= Promise.resolve().then(adultAddresses).catch(() => null).then(list => {
+      const pairs = adultPairs(list)
+      askFailed = pairs.length ? null : now()
+      return pairs
+    }).finally(() => { asking = null })
+    return await asking
+  }
+
+  /**
+   * None of the addresses the 成人源 has (`tried`) answered: where it is now, asked once. → the ones not tried yet, the
+   * new list kept in the place of the old; [] when it is where it was, nobody says, or the player turned it off meanwhile.
+   */
+  async function adultMoved(tried) {
+    if (!tune()['workshop.retryChangedAddress'] || adult.addresses?.length) return []
+    const before = await readPrefs()
+    const allowed = current => current.agreed && adultOpen(current) && current.adultAt === before.adultAt
+    if (!allowed(before)) return []
+    const pairs = await askAddresses()
+    if (held.getStore()?.controller.signal.aborted) throw cancelledError()
+    const fresh = pairs.filter(one => !tried.some(old => old.base === one.base && old.files === one.files))
+    if (!fresh.length) return []
+    let kept = false
+    await savePrefs(current => {
+      kept = allowed(current)
+      return kept ? { adultAddresses: pairs } : {}
+    })
+    return kept ? fresh : []
+  }
+
+  // Called only after explicit refresh or a verified file-cache miss.
+  async function adultForDownload() {
+    const prefs = await readPrefs()
+    const allowed = current => current.agreed && adultOpen(current)
+    if (!allowed(prefs)) throw failure(403, msg`工坊里没有这个条目（可能已经下架）`)
+    const source = sourceOf(OFFICIAL_ADULT.id)
+    if (source?.addresses.length) return source
+    const pairs = await askAddresses()
+    if (held.getStore()?.controller.signal.aborted) throw cancelledError()
+    if (!pairs.length) throw failure(502, msg`没取到成人源地址`)
+    await savePrefs(current => {
+      if (!allowed(current) || current.adultAt !== prefs.adultAt) throw failure(403, msg`没取到成人源地址`)
+      return adultPairs(current.adultAddresses).length ? {} : { adultAddresses: pairs }
+    })
+    return sourceOf(OFFICIAL_ADULT.id)
+  }
+
   /** Reads every source again (force), or once after the app starts. */
-  async function refresh({ force = false } = {}) {
+  async function refresh({ force = false, manual = false } = {}) {
     if (!(await readPrefs()).agreed) throw failure(403, msg`先看完工坊的说明并同意，工坊才会联网`)
     if (!force && started) return
+    const source = sourceOf(OFFICIAL_ADULT.id)
+    let addressError
+    if (manual && source && !source.addresses.length) {
+      try { await adultForDownload() } catch (error) { addressError = error }
+      if (refreshing) await refreshing
+    }
     started = true
     refreshing ??= Promise.all(sources.map(refreshSource)).then(applyTakedowns).then(async () => updateCounts(await readPrefs()).catch(() => {})).finally(() => {
       refreshing = null
     })
     await refreshing
+    if (addressError) throw addressError
+    // Its listing was reached at none of the addresses it had: it may be elsewhere now.
+    const missed = sourceOf(OFFICIAL_ADULT.id)
+    if (manual && missed?.addresses.length && loaded.get(missed.id)?.unreached && (await adultMoved(missed.addresses)).length) {
+      await refreshSource(sourceOf(missed.id))
+      await applyTakedowns()
+    }
   }
 
   /**
@@ -1525,18 +1770,37 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
    * Each may weigh what its source may carry (maxFileOf: 500 MB from the official ones, 100 MB from a third party).
    */
   async function fileOf(entry, file = entry.item.file) {
-    const order = addressOrder(entry.source, entry.state.address)
-    const urls = order.map(address => fileUrl(address, file))
+    // Of the 成人源: the addresses it had, all of them tried; null when it was just asked where it is.
+    let tried = null
+    const urls = async () => {
+      const had = entry.source.id === OFFICIAL_ADULT.id && sourceOf(OFFICIAL_ADULT.id)?.addresses.length > 0
+      const source = entry.source.id === OFFICIAL_ADULT.id ? await adultForDownload() : entry.source
+      if (had) tried = source.addresses
+      const preferred = source.addresses.find(a => a.base === entry.state.address?.base && a.files === entry.state.address?.files)
+      return addressOrder(source, preferred).map(address => fileUrl(address, file))
+    }
     const max = maxFileOf(file.name, isOfficial(entry.source.id))
     // Not pruned from the cache while an install or update has it in hand (the reviewer's M1 on e3e140a).
     hold(file.sha256)
     try {
-      if (packLike(file.name)) return await bigFileOf(entry, file, urls, max)
-      return await checked(entry.source, urls, file.sha256, max, 'files', `.${fileKind(file.name)}`)
+      const fetched = from => (packLike(file.name) ? bigFileOf(entry, file, from, max) : checked(entry.source, from, file.sha256, max, 'files', `.${fileKind(file.name)}`))
+      try {
+        return await fetched(urls)
+      } catch (error) {
+        // Nobody answered at the addresses it had: once more at the ones it has now, if they are others.
+        const moved = tried && error.failures?.length && error.failures.every(notReached) ? await adultMoved(tried) : []
+        if (!moved.length) throw error
+        return await fetched(async () => moved.map(address => fileUrl(address, file)))
+      }
     } catch (error) {
       // Not enough room: said as it is.
       if (error.status) throw error
       if (error.code === 'cancelled' || held.getStore()?.controller.signal.aborted) throw failure(409, msg`已取消下载`, { cancelled: true })
+      if (error.failures?.length) {
+        if (error.failures.some(e => e?.badContent)) throw failure(502, msg`下载失败：文件校验没通过，指纹对不上`)
+        if (error.failures.every(e => e?.httpStatus === 404)) throw failure(502, msg`下载失败：该版本文件不存在`)
+        if (error.failures.every(notReached)) throw failure(502, msg`下载失败：连不上下载服务器`)
+      }
       throw failure(502, msg`下载失败：${error.message}`)
     }
   }
@@ -1558,7 +1822,7 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
   const downloading = new Map()
   const stoppers = new Map()
   // The task each download is part of (its stop: holding).
-  const tasks = new Map()
+  const downloadTasks = new Map()
 
   /** A cached big file still holds what it should: its size, then its SHA-256 read as a stream. → its path, or null. */
   async function keptFile(sourceId, sha, ext, size = null) {
@@ -1575,7 +1839,7 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
    * is enough. It may be stopped (cancelDownload) waiting or under way; it stops itself when too slow, or past a
    * deadline that grows with its size.
    */
-  async function bigFileOf(entry, file, urls, max) {
+  async function bigFileOf(entry, file, addresses, max) {
     const ext = fileKind(file.name)
     // A listing that gives no size: taken as the most such a file may weigh, for the room, the deadline (the page then
     // shows how much has come, with no share of a whole).
@@ -1590,7 +1854,7 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
     const stop = new AbortController()
     stoppers.set(id, stop)
     downloading.set(id, { id, itemId: entry.item.id, ticket: held.getStore()?.ticket ?? '', name: entry.item.name, received: 0, total: known ? file.size : 0, waiting: true })
-    tasks.set(id, held.getStore()?.controller ?? null)
+    downloadTasks.set(id, held.getStore()?.controller ?? null)
     const run = bigLane.then(async () => {
       if (stop.signal.aborted) throw cancelledError()
       downloading.set(id, { ...downloading.get(id), waiting: false })
@@ -1599,9 +1863,28 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
       if (again) return again
       // The room looked at now, after the download before this one has taken its share.
       await roomFor(entry.item.name, weight * 2.5)
+      const urls = await addresses()
+      if (stop.signal.aborted) throw cancelledError()
       const dest = path.join(cacheOf(entry.source.id), 'files', `${file.sha256}.${ext}`)
       await mkdir(path.dirname(dest), { recursive: true })
       const deadline = Date.now() + Math.max(10 * 60 * 1000, (2 * weight * 1000) / DEADLINE_RATE)
+      // An update: only the parts of it that are not in the version kept here (增量更新), where that can be; else whole.
+      const say = change => downloading.has(id) && downloading.set(id, { ...downloading.get(id), ...change })
+      const base = known ? await oldFileOf(entry) : null
+      if (base) {
+        const parts = rangesOf(urls, { size: file.size, proxy: proxy(), retryMs: downloadRetryMs, signal: stop.signal, deadline, ...downloadLimits })
+        let need = file.size
+        try {
+          if (await deltaTo(base, dest, { sha: file.sha256, size: file.size, fetchRange: parts.fetchRange, stopped: parts.stopped, onPlan: bytes => { need = bytes; say({ total: bytes, whole: file.size }) }, onProgress: received => say({ received }) })) {
+            const job = jobs.get(downloading.get(id)?.ticket)
+            if (job) job.partial = { fetched: need, whole: file.size }
+            return diskFile(dest, file.size)
+          }
+        } finally {
+          parts.close()
+        }
+        say({ received: 0, total: file.size, whole: 0 })
+      }
       await downloadTo(urls, dest, { sha: file.sha256, max, size: known ? file.size : null, proxy: proxy(), retryMs: downloadRetryMs, signal: stop.signal, deadline, ...downloadLimits, onProgress: received => downloading.set(id, { ...downloading.get(id), received }) })
       return diskFile(dest, (await stat(dest)).size)
     })
@@ -1614,8 +1897,22 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
     } finally {
       downloading.delete(id)
       stoppers.delete(id)
-      tasks.delete(id)
+      downloadTasks.delete(id)
     }
+  }
+
+  /** The version of `entry`'s 文件包 or mod installed here, or one before it, still kept on disk: its path, or null. */
+  async function oldFileOf(entry) {
+    const record = (await readInstalled()).items[entry.item.id]
+    if (record?.source !== entry.source.id) return null
+    for (const one of [record, ...(record.history ?? [])]) {
+      if (!packLike(one.fileName ?? '')) continue
+      const file = path.join(cacheOf(entry.source.id), 'files', `${one.fileSha256}.${fileKind(one.fileName)}`)
+      if (!(await stat(file).catch(() => null))?.isFile()) continue
+      hold(one.fileSha256)
+      return file
+    }
+    return null
   }
 
   /** Stops the download `id` (waiting or under way): what it wrote is deleted, its install says 已取消下载. */
@@ -1624,7 +1921,7 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
     if (!stop) throw failure(404, msg`这个下载已经结束了`)
     stop.abort()
     // The rest of what it was for (an install's other files) stops too.
-    tasks.get(id)?.abort(cancelledError())
+    downloadTasks.get(id)?.abort(cancelledError())
     return { ok: true }
   }
 
@@ -1671,7 +1968,7 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
       // A plugin: its scripts and pages read as a card's code is; the union of what the source lists and what is found.
       const plugin = cleanPluginFile(json)
       if (!plugin) throw failure(400, msg`这不是 CicaTavern 的插件文件`)
-      const found = scanPlugin(plugin)
+      const { scripts: found } = abilityPlan(plugin)
       if (found && declared && !entry.item.scripts) throw failure(400, msg`这个文件里有脚本，但清单里没写，没有安装`)
       const scripts = unionScripts(declared ? entry.item.scripts : null, found)
       if (scripts?.remote) throw failure(400, msg`这个条目会从网上加载代码运行，官方的工坊不收这种`)
@@ -1704,7 +2001,7 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
     }
   }
 
-  async function putEntry(entry, { file = entry.item.file, version = entry.item.version, serial = entry.item.serial, replace = null, record = null, installed, resetGrants = false }) {
+  async function putEntry(entry, { file = entry.item.file, version = entry.item.version, serial = entry.item.serial, replace = null, record = null, installed }) {
     const bytes = await fileOf(entry, file)
     const scripts = await checkContent(entry, bytes, file.sha256 === entry.item.file.sha256, fileKind(file.name))
     const promptCode = await promptCodeOf(entry, bytes, fileKind(file.name))
@@ -1737,9 +2034,9 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
       return installed.items[entry.item.id]
     }
     const put = await local.put(entry.item.type, bytes, { name: entry.item.name, fileName: file.name, replace, sha256: file.sha256 })
-    if (entry.item.type === 'card') await local.cardScripts(put.localId, { scripts, official: isOfficial(entry.source.id), update: Boolean(replace), resetGrants })
+    if (entry.item.type === 'card') await local.cardScripts(put.localId, { scripts, official: isOfficial(entry.source.id), update: Boolean(replace) })
     // A plugin from the official source was read by a person before it was listed (checkRequires: unread); any other is 未审核.
-    if (entry.item.type === 'plugin') await local.pluginScripts(put.localId, { scripts, reviewed: isOfficial(entry.source.id), resetGrants })
+    if (entry.item.type === 'plugin') await local.pluginScripts(put.localId, { scripts, reviewed: isOfficial(entry.source.id), before: replace ? record?.scripts ?? null : null })
     const localPrint = await local.print(entry.item.type, put.localId)
     const at = new Date(now()).toISOString()
     const history = record ? [{ version: record.version, fileSha256: record.fileSha256, fileName: record.fileName, at: record.updatedAt ?? record.installedAt }, ...(record.history ?? [])].slice(0, KEEP_VERSIONS - 1) : []
@@ -1823,7 +2120,8 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
 
   /** 安装: the item and (unless said otherwise) the 依赖 it lacks. The page can undo it once. */
   function install(id, { withDeps = true, choice = null, ticket = '' } = {}) {
-    return oneAtATime(async () => {
+    return tracked('install', id, ticket, (key, begin) => oneAtATime(async () => {
+      await begin()
       const entry = await seenItem(id)
       const abyss = abyssOpen(await readPrefs())
       const installed = await readInstalled()
@@ -1862,7 +2160,7 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
         // What this install put in already comes out again: it is all or nothing.
         for (const doneId of done) {
           const record = installed.items[doneId]
-          if (record && !record.adopted && record.type !== 'mod') await local.remove(record.type, record.localId).catch(() => {})
+          if (record && !record.adopted && record.type !== 'mod') await local.remove(record.type, record.localId, { bin: false }).catch(() => {})
           delete installed.items[doneId]
         }
         throw error
@@ -1875,7 +2173,7 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
       const reported = done.filter(doneId => isOfficial(installed.items[doneId]?.source))
       if (prefs.report !== false && reported.length) Promise.resolve().then(() => report(reported)).catch(() => {})
       return { installed: await Promise.all(done.map(doneId => installedView(installed.items[doneId], installed))), undo: installed.undo, ...(tried ? { replaced: 'local' } : {}) }
-    }, ticket)
+    }, key))
   }
 
   /**
@@ -1968,7 +2266,8 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
    * the changed one left as the player's own) or nothing (409, which says so; 不更新 is not asking).
    */
   function update(id, { choice = null, back = false, confirmMore = false, ticket = '' } = {}) {
-    return oneAtATime(async () => {
+    return tracked(back ? 'rollback' : 'update', id, ticket, (key, begin) => oneAtATime(async () => {
+      await begin()
       // Nothing of 深渊区 fetched while it is not open (nor of 18+ with 成人内容 off): no update, no going back; and
       // answered as for an id that is not there, before anything else, so a guess learns nothing (the reviewer's M5).
       const entry = await seenItem(id)
@@ -2004,8 +2303,8 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
         await saveInstalled(installed)
         return { installed: await installedView(saved, installed) }
       }
-      const more = moreThan(record.scripts, next)
-      if (asksMore(more) && !confirmMore) throw failure(409, msg`新版本的脚本多了能力`, { needsConfirm: true, more })
+      const diff = upgradeDiff(record.scripts, next)
+      if (diff.more && !confirmMore) throw failure(409, msg`新版本的脚本多了能力`, { needsConfirm: true, more: addedBy(diff) })
       // A card with mods: the new version with them over it is what is asked about, before anything is written.
       const confirmed = record.scripts
       if (modded) {
@@ -2016,9 +2315,8 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
         if (choice !== 'new' && !view.missing) await layers.restore(record.localId)
         await layers.forget(record.localId)
       }
-      const resetGrants = more.uses.some(code => REASK_ON_UPGRADE.includes(code)) || more.hosts.length > 0
       const replace = view.missing || choice === 'new' ? null : record.localId
-      const saved = await putEntry(entry, { ...target, replace, record, installed, resetGrants })
+      const saved = await putEntry(entry, { ...target, replace, record, installed })
       if (choice === 'new') saved.keptLocal = record.localId
       if (modded) await stack(installed, id, { choice: 'overwrite', confirmMore: true, confirmed })
       installed.undo = null
@@ -2026,7 +2324,7 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
       // The mods that are on but not for this version: they wait (第八节 3), and the page says so.
       const paused = modsOf(installed, id).filter(one => one.enabled !== false && !versionInRange(saved.version, one.forVersion ?? '')).map(one => one.name)
       return { installed: await installedView(saved, installed), ...(paused.length ? { paused } : {}) }
-    }, ticket)
+    }, key))
   }
 
   /** 撤销这次安装: what the last install put in comes out, once, if nothing was installed or updated since. */
@@ -2063,26 +2361,30 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
   /** 删除 in 已安装: the local copy goes too (`keep`: only the record), as 删除 in its own window would. */
   function remove(id, { keep = false, choice = null } = {}) {
     return oneAtATime(async () => {
-      const installed = await readInstalled()
-      const record = installed.items[id]
-      if (!record) throw failure(404, msg`还没装过这个条目`)
-      if (record.type === 'mod') {
-        // A mod comes off: its card stacked again without it.
-        const before = JSON.stringify(installed)
-        delete installed.items[id]
-        if (installed.items[record.for]) {
-          try {
-            await stack(installed, record.for, { choice, confirmMore: true })
-          } catch (error) {
-            Object.assign(installed, JSON.parse(before))
-            throw error
-          }
+      const changeId = await removeOne(await readInstalled(), id, { keep, choice })
+      return { removed: id, ...(changeId ? { changeId } : {}) }
+    })
+  }
+
+  /** One item of `installed` out, saved: in this device's turn already (remove, removeSeveral). What it deletes goes through local.remove. → its record in 改动和回收站, for one that went to the bin. */
+  async function removeOne(installed, id, { keep = false, choice = null } = {}) {
+    const record = installed.items[id]
+    if (!record) throw failure(404, msg`还没装过这个条目`)
+    let gone = null
+    if (record.type === 'mod') {
+      // A mod comes off: its card stacked again without it.
+      const before = JSON.stringify(installed)
+      delete installed.items[id]
+      if (installed.items[record.for]) {
+        try {
+          await stack(installed, record.for, { choice, confirmMore: true })
+        } catch (error) {
+          Object.assign(installed, JSON.parse(before))
+          throw error
         }
-        if (installed.undo?.ids?.includes(id)) installed.undo = null
-        await saveInstalled(installed)
-        return { removed: id }
       }
-      if (!keep && !record.adopted) await local.remove(record.type, record.localId).catch(error => {
+    } else {
+      if (!keep && !record.adopted) gone = await local.remove(record.type, record.localId).catch(error => {
         if (error.status !== 404) throw error
       })
       // A card's mods go with it (kept, the card stays as they left it, its own now).
@@ -2091,9 +2393,65 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
         await layers.forget(record.localId)
       }
       delete installed.items[id]
-      if (installed.undo?.ids?.includes(id)) installed.undo = null
-      await saveInstalled(installed)
-      return { removed: id }
+    }
+    if (installed.undo?.ids?.includes(id)) installed.undo = null
+    await saveInstalled(installed)
+    return gone?.changeId ?? null
+  }
+
+  /** Those of `ids` installed here, each once. */
+  const recordsOf = (installed, ids) => [...new Set((Array.isArray(ids) ? ids : []).map(String))].filter(id => Object.hasOwn(installed.items, id)).map(id => installed.items[id])
+
+  /**
+   * 批量卸载, before it: what each of `ids` is and what uses it → { items: [{ id, type, name, adopted (only the record
+   * goes), modified, missing, uses: { chats, cards, global, default } (in-use.mjs), mods: [names that go with a card],
+   * cardLabel (a mod's card) }] }. One no longer installed is left out. Nothing is changed.
+   */
+  async function checkRemoval(ids) {
+    const installed = await readInstalled()
+    const records = recordsOf(installed, ids)
+    const cardOf = record => (record.type === 'mod' ? installed.items[record.for] ?? null : null)
+    // A mod is used by the chats of its card, while it is on.
+    const uses = await local.inUse(records.map(record => {
+      const card = cardOf(record)
+      return record.type !== 'mod' ? { type: record.type, localId: record.localId } : { type: card && record.enabled !== false ? 'card' : 'mod', localId: card?.localId ?? null }
+    }))
+    const views = await Promise.all(records.map(record => installedView(record, installed)))
+    return {
+      items: records.map((record, i) => ({
+        id: record.id,
+        type: record.type,
+        name: record.type === 'mod' ? views[i].name : record.label ?? views[i].name,
+        adopted: record.adopted === true,
+        modified: views[i].modified,
+        missing: views[i].missing,
+        // Its own copy stays, or is gone already: nothing loses anything.
+        uses: record.adopted || views[i].missing ? { chats: 0, cards: [], global: false, default: false } : uses[i],
+        mods: record.type === 'card' ? modsOf(installed, record.id).map(one => one.name) : [],
+        ...(cardOf(record) ? { cardLabel: cardOf(record).label ?? cardOf(record).name } : {}),
+      })),
+    }
+  }
+
+  /**
+   * 批量卸载: each of `ids` out as 删除 takes it, in one turn, the record saved after each (stopped part-way, what is
+   * listed is still what is here). One that cannot go stays, and the rest go on. The cards first: their mods go with
+   * them, and are not stacked again one by one. → { removed: [ids], failed: [{ id, name, error, needsChoice? }] }.
+   */
+  function removeSeveral(ids) {
+    return oneAtATime(async () => {
+      const installed = await readInstalled()
+      const removed = []
+      const failed = []
+      for (const record of recordsOf(installed, ids).sort((a, b) => (a.type === 'card' ? 0 : 1) - (b.type === 'card' ? 0 : 1))) {
+        try {
+          if (installed.items[record.id]) await removeOne(installed, record.id)
+          removed.push(record.id)
+        } catch (error) {
+          failed.push({ id: record.id, name: record.label ?? record.name, error: error.message, ...(error.needsChoice ? { needsChoice: true } : {}) })
+        }
+      }
+      return { removed, failed }
     })
   }
 
@@ -2192,9 +2550,9 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
     const listed = [cardEntry?.item.file.sha256 === card.fileSha256 ? cardEntry.item.scripts : null, ...read.map(one => entryOf(one.record)?.item.scripts ?? null)].filter(Boolean)
     const scripts = unionScripts(listed.reduce((all, one) => unionScripts(all, one), null), scanCard(raw))
     if (scripts?.remote) throw failure(400, msg`装上这些 mod 后卡会从网上加载代码运行，官方的工坊不收这种`)
-    const more = moreThan(confirmed === undefined ? card.scripts : confirmed, scripts)
-    if (asksMore(more) && !confirmMore) throw failure(409, msg`装上 mod 后卡的脚本多了能力`, { needsConfirm: true, more })
-    const resetGrants = more.uses.some(code => REASK_ON_UPGRADE.includes(code)) || more.hosts.length > 0
+    const diff = upgradeDiff(confirmed === undefined ? card.scripts : confirmed, scripts)
+    const more = addedBy(diff)
+    if (diff.more && !confirmMore) throw failure(409, msg`装上 mod 后卡的脚本多了能力`, { needsConfirm: true, more })
     if (dryRun) return { more }
 
     // Written: pictures back to the card's own, the text, the mods' pictures over it, what the code may do.
@@ -2207,7 +2565,7 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
     // (第二次复核 R6): its addresses, its scripts off when that mod first goes on (later the player's switch is kept).
     const thirdParty = read.some(one => !isOfficial(one.record.source))
     const thirdPartyNew = read.some(one => !isOfficial(one.record.source) && !one.record.appliedAt)
-    await local.cardScripts(card.localId, { scripts, official: isOfficial(card.source) && !thirdParty, update: !thirdPartyNew, resetGrants })
+    await local.cardScripts(card.localId, { scripts, official: isOfficial(card.source) && !thirdParty, update: !thirdPartyNew })
     card.localPrint = await local.print('card', card.localId)
     card.scripts = scripts ? { uses: scripts.uses, hosts: scripts.hosts, sha256: scripts.sha256 } : null
     if (read.length) card.modded = true
@@ -2314,7 +2672,8 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
    * no mod to ask about. The others are left, each with why, for the player to update one by one.
    */
   /** `except`: those whose newer version the player ignores (忽略这一版): left as they are, not said either. */
-  async function updateAll({ except = [] } = {}) {
+  const updateAll = options => asked.run(now(), () => updateEach(options))
+  async function updateEach({ except = [] } = {}) {
     const list = await installedList()
     list.items = list.items.filter(one => !except.includes(one.id))
     const updated = []
@@ -2336,7 +2695,9 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
     const list = await Promise.all(Object.values(installed.items).map(record => installedView(record, installed)))
     // A malicious one is told once, here, until the player has seen it.
     const warnings = list.filter(view => (view.revoked?.reason === 'malicious' || view.badSource) && !installed.items[view.id].warnedAt)
-    return { items: list, undo: installed.undo, warnings, same: await sameAsReviewed(installed) }
+    const same = await sameAsReviewed(installed)
+    await local.keepPrints()
+    return { items: list, undo: installed.undo, warnings, same }
   }
 
   /**
@@ -2355,9 +2716,9 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
     if (!known.size) return []
     const fromWorkshop = new Set(Object.values(installed.items).map(record => record.localId))
     const out = []
-    for (const card of await store.listCards()) {
-      const match = card.fileSha256 && !fromWorkshop.has(card.id) ? known.get(card.fileSha256) : null
-      if (match && card.filePrint === cardPrint(card)) out.push({ cardId: card.id, ...match })
+    for (const card of await local.unchangedCards()) {
+      const match = fromWorkshop.has(card.id) ? null : known.get(card.file)
+      if (match) out.push({ cardId: card.id, ...match })
     }
     return out
   }
@@ -2424,7 +2785,7 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
       if (!adult.addresses?.length) {
         // Where it is now, asked each time it is turned on: the backend may have moved it.
         const asked = await adultAddresses().catch(() => null)
-        const usable = Array.isArray(asked) ? asked.filter(address => usableSource({ addresses: [address] })).slice(0, 4).map(address => ({ name: String(address.name ?? '').slice(0, 40), base: address.base, ...(address.files ? { files: address.files } : {}) })) : []
+        const usable = adultPairs(asked)
         if (usable.length) addresses = usable
       }
       await savePrefs({ adult: true, adultAddresses: addresses, adultAt: new Date(now()).toISOString() })
@@ -2573,13 +2934,17 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
     // `thirdParty`: `type|localId` of what came from a third-party source, which nobody reviewed (the page asks before
     // trusting it, wherever its trust card is).
     const thirdParty = new Set()
+    // `items`: `type|localId` → the item it is, as its source lists it.
+    const items = new Map()
     const installed = await readInstalled()
+    for (const [id, record] of Object.entries(installed.items)) if (record.localId) items.set(`${record.type}|${record.localId}`, id)
     for (const record of [...Object.values(installed.items), ...(await syncedRecords(installed)).filter(record => record.type === 'card')]) {
       if (!record.localId) continue
       ;(out[record.type] ??= new Map()).set(record.localId, record.fileSha256 ?? '')
       if (!isOfficial(record.source)) thirdParty.add(`${record.type}|${record.localId}`)
     }
     Object.defineProperty(out, 'thirdParty', { value: thirdParty })
+    Object.defineProperty(out, 'items', { value: items })
     return out
   }
 
@@ -2737,7 +3102,7 @@ export function createWorkshop({ store, local, version, edition = 'personal', so
     return trustMarks()
   }
 
-  return { backendAddresses, listedFile, status, atStart, refresh, downloads, cancelDownload, ensureRead, refreshIfStale, catalog, cachedCatalog, detail, preview, install, installModFile, update, undo, remove, setMod, cardBase, localIds, originOf, noteCard, checkCards, installed: installedList, updateAll, acknowledge, picture, agree, settings, inspectSource, addSource, removeSource, officialKindOf, officialSeen, officialListing, listedInfo, cachedPictures, seenIds, shownOfficialIds, heldCards, syncHolds, clearCache, blockText, trustMarks, rebuildMarks }
+  return { backendAddresses, listedFile, status, atStart, refresh, downloads, cancelDownload, tasks, cancelTask, clearTasks, ensureRead, refreshIfStale, catalog, cachedCatalog, detail, preview, install, installModFile, update, undo, remove, checkRemoval, removeSeveral, setMod, cardBase, localIds, originOf, noteCard, checkCards, installed: installedList, updateAll, acknowledge, picture, agree, settings, inspectSource, addSource, removeSource, officialKindOf, officialSeen, officialListing, listedInfo, cachedPictures, seenIds, shownOfficialIds, heldCards, syncHolds, clearCache, blockText, trustMarks, rebuildMarks }
 }
 
 function parseJson(bytes) {

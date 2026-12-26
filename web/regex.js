@@ -12,6 +12,7 @@ import { t } from '/i18n.js'
 import { VN_ID, isBuiltinPreset } from '/shared/basic.js'
 import { applyScripts, effectFlags, effectOf, isRegexFile, PLACEMENT, regexFromString, scriptsInFile, stScripts } from '/shared/regex.js'
 import { HTML_LIKE, regexTrust } from '/render.js'
+import { countedApi } from '/edit-elsewhere.js'
 
 /**
  * 从工坊装的正则集、预设或插件: whether what it builds runs its scripts (render.js regexTrust; 第五次复核 Q2). Trusted
@@ -36,11 +37,11 @@ export function workshopTrustRow(el, key, print, changed = () => dispatchEvent(n
   const draw = () => {
     const trusted = regexTrust.trusted(key, print)
     // Taken down as malicious, from a source not read now, or the server's marks not read: nothing to trust, whatever was kept.
-    const barred = regexTrust.held(print)
-    const turn = () => {
-      if (trusted) regexTrust.revoke(key)
-      else if (ask && !ask()) return
-      else regexTrust.trust(key, print)
+    const barred = regexTrust.held(print, key)
+    const turn = async () => {
+      if (!trusted && ask && !ask()) return
+      const saved = trusted ? regexTrust.revoke(key) : regexTrust.trust(key, print)
+      if (saved) await saved
       draw()
       changed()
     }
@@ -59,7 +60,7 @@ export function workshopTrustRow(el, key, print, changed = () => dispatchEvent(n
       row.classList.toggle('quiet', false)
       row.replaceChildren(...[
         el('span', { class: 'workshop-trust-badge', text: t`工坊` }),
-        el('span', { class: 'workshop-trust-text', text: heldText(regexTrust.why(print)) }),
+        el('span', { class: 'workshop-trust-text', text: heldText(regexTrust.why(print, key)) }),
         // The record of malicious files does not read: the player has it made again (rebuildTrustMarks).
         regexTrust.why(print) === 'broken' ? el('span', { class: 'workshop-trust-actions' }, [el('button', { type: 'button', class: 'btn small', text: t`重新整理`, onclick: () => rebuildTrustMarks().then(draw, error => alert(error.message)) })]) : null,
       ].filter(Boolean))
@@ -75,11 +76,13 @@ export function workshopTrustRow(el, key, print, changed = () => dispatchEvent(n
         : [el('button', { type: 'button', class: 'btn small primary', text: label, onclick: turn })]),
     ].filter(Boolean))
   }
+  row.refreshTrust = draw
   draw()
   return row
 }
 /** Why a file from the workshop is held now (render.js regexTrust.why), in a line. */
 export function heldText(why) {
+  if (why === 'device') return t`暂时没读到安全记录，正在恢复。状态栏可能暂时没有数据，不用重新信任。`
   if (why === 'unknown') return t`没能读到工坊的下架记录，暂时不能信任：它拼出或改过的界面先不运行脚本。`
   if (why === 'broken') return t`安全记录损坏，工坊装的正则集、预设和插件先不能信任：它们拼出或改过的界面先不运行脚本。点「重新整理」按现在能查到的重建记录。`
   if (why === 'blocked') return t`工坊把它标为恶意，不能信任：它拼出或改过的界面一直不运行脚本。`
@@ -194,7 +197,8 @@ export function regexChangeParts(el, { untried = t`这个对话还没有回复�
  * @param onChanged - ({ global?, sets?, card?: { id, scripts }, preset?: { id, scripts } }) after scripts were saved.
  * @param openTalk - talk-dialog.js: 对话修改 on a place's scripts.
  */
-export function initRegex({ api, el, toast, guard, saveFile, context, getCards, onChanged, openTalk }) {
+export function initRegex({ api: ask, el, toast, guard, saveFile, context, getCards, onChanged, openTalk }) {
+  const { api, settled } = countedApi(ask)
   const $ = id => document.getElementById(id)
   const dialog = $('regex-dialog')
   const state = {
@@ -946,6 +950,8 @@ export function initRegex({ api, el, toast, guard, saveFile, context, getCards, 
       const holder = more.firstChild
       if (!holder.firstChild) holder.append(editor(place, id, draft, stored, row))
     }
+    // What is written in its editor and not saved, as a script; null for nothing (editor).
+    row.written = () => null
     row.refresh = () => {
       const script = stored()
       if (!script) return
@@ -1048,6 +1054,7 @@ export function initRegex({ api, el, toast, guard, saveFile, context, getCards, 
     const saveButton = el('button', { type: 'button', class: 'btn primary small', text: draft ? t`添加` : t`保存`, disabled: !editable })
     // 保存 waits for a valid pattern and, on an existing script, for a change.
     const unchanged = () => !draft && JSON.stringify(current()) === JSON.stringify(stored())
+    row.written = () => (draft || unchanged() ? null : current())
     const changed = () => {
       runTest()
       saveButton.disabled = !editable || !current().findRegex || !regexFromString(current().findRegex) || unchanged()
@@ -1069,6 +1076,7 @@ export function initRegex({ api, el, toast, guard, saveFile, context, getCards, 
       }
       const before = stored()
       await save(into, into.scripts.map(s => (s.id === id ? next : s)), [before, next])
+      row.querySelector('.elsewhere')?.remove()
       row.refresh()
       renderNav()
       changed()
@@ -1280,5 +1288,61 @@ export function initRegex({ api, el, toast, guard, saveFile, context, getCards, 
     dialog.querySelector('.preset-layout').classList.toggle('show-main', Boolean(wanted && placeOf(wanted)))
   }
 
-  return { open, importScripts }
+  /**
+   * A plugin, a script or an undo changed the card or the preset here, or which cards the sets are for (`keys`:
+   * app.js libraryChanged): shown as they are now. Every save writes a place's whole list, so an old one kept here would
+   * take the others' changes away. What is written in an editor and not saved stays written.
+   */
+  let looking = 0
+  async function changedElsewhere(keys) {
+    const about = () => [state.card && `card:${state.card.id}`, state.preset && `preset:${state.preset.id}`, 'picks'].some(key => keys.includes(key))
+    if (!dialog.open || !about()) return
+    const turn = ++looking
+    await settled()
+    const { card, preset } = state
+    const listOf = url => api(url).then(one => one.regexScriptList ?? [], error => {
+      if (error.status !== 404) throw error
+      return []
+    })
+    const [all, ofCard, ofPreset] = await Promise.all([api('/api/regex'), card && listOf(`/api/cards/${card.id}`), preset && !preset.builtin && listOf(`/api/presets/${preset.id}`)])
+    if (turn !== looking || !dialog.open || state.card !== card || state.preset !== preset) return
+    const print = () => JSON.stringify([shown().scripts, shown().set?.cardIds])
+    const scriptsNow = () => new Map(shown().scripts.map(script => [script.id, JSON.stringify(script)]))
+    const before = print()
+    const had = scriptsNow()
+    const written = new Map([...rows].map(([id, row]) => [id, row.written()]).filter(([, script]) => script))
+    state.global = all.scripts
+    state.sets = all.sets ?? []
+    if (ofCard) card.scripts = ofCard
+    if (ofPreset) preset.scripts = ofPreset
+    if (!placeOf(state.selected)) return select('global')
+    renderNav()
+    if (print() === before) return
+    const now = scriptsNow()
+    // Said in the editor it is about.
+    const notes = new Map()
+    for (const id of [...rows.keys()]) {
+      if (id === 'draft' || now.get(id) === had.get(id)) continue
+      const own = written.get(id)
+      if (own && now.has(id)) {
+        notes.set(id, t`刚才别处改了它（插件或脚本）。你写的还在，点「保存」就以你写的为准。`)
+        continue
+      }
+      rows.delete(id)
+      if (!own || state.draft) continue
+      state.draft = { ...own, id: newId() }
+      notes.set('draft', t`它刚才在别处被删掉了（插件或脚本）。你写的留成了一条新的，点「添加」才会存。`)
+    }
+    for (const id of [...state.open, ...state.picked]) if (!now.has(id)) [state.open, state.picked].forEach(set => set.delete(id))
+    const at = document.activeElement
+    redraw()
+    for (const [id, text] of notes) {
+      const form = rows.get(id)?.querySelector('.regex-form')
+      form?.querySelector('.elsewhere')?.remove()
+      form?.prepend(el('p', { class: 'elsewhere', role: 'status', text }))
+    }
+    if (dialog.contains(at)) at.focus({ preventScroll: true })
+  }
+
+  return { open, importScripts, changedElsewhere: guard(changedElsewhere) }
 }

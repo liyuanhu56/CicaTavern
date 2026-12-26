@@ -114,19 +114,29 @@ export function workshopCommunityRoutes({ workshop, workshopBackend, workshopOpt
 }
 
 export function workshopCatalogRoutes({
+  assetJobs, phoneTrust,
   workshop, workshopBackend, workshopCatalog, accountView, registerKeyIfIn, authorKey,
   publisher, rememberExport, submissionsOfBackend, withListing, readHiddenSubmissions, saveHiddenSubmissions, proposals, fromFile,
 }) {
+  const downloadList = () => ({
+    downloads: workshop.downloads(),
+    tasks: [...workshop.tasks(), ...assetJobs.tasks()].sort((a,b) => a.at.localeCompare(b.at)),
+  })
   return [
     // What trust goes by (file prints taken down as malicious, and the official ones): read before a chat is drawn.
-    ['GET', /^\/api\/workshop\/trust-marks$/, () => workshop.trustMarks()],
+    ['GET', /^\/api\/workshop\/trust-marks$/, async () => {
+      const marks = await workshop.trustMarks()
+      if (phoneTrust) marks.deviceTrust = await phoneTrust.read().catch(() => null)
+      return marks
+    }],
+    ...(phoneTrust ? [['PUT', /^\/api\/workshop\/plugin-trust$/, (_, body) => phoneTrust.change(body)]] : []),
     // 重新整理: the record of malicious files made again from what can be worked out now, when it does not read.
     ['POST', /^\/api\/workshop\/trust-marks\/rebuild$/, () => workshop.rebuildMarks()],
     ['GET', /^\/api\/workshop\/catalog$/, (_, __, url) => workshopCatalog(url)],
     // The window opened: read again only when the last read is over an hour old; { refreshed } and, if so, the new list.
     ['POST', /^\/api\/workshop\/refresh-if-stale$/, async () => ((await workshop.refreshIfStale()) ? { refreshed: true, ...(await workshop.catalog()) } : { refreshed: false })],
     ['POST', /^\/api\/workshop\/refresh$/, async () => {
-      await workshop.refresh({ force: true })
+      await workshop.refresh({ force: true, manual: true })
       return workshop.catalog()
     }],
     ['GET', /^\/api\/workshop\/items\/([\w.-]+)$/, ([id]) => workshop.detail(id)],
@@ -139,8 +149,20 @@ export function workshopCatalogRoutes({
     ['POST', /^\/api\/workshop\/update-all$/, (_, body) => workshop.updateAll({ except: Array.isArray(body?.except) ? body.except.map(String) : [] })],
     ['POST', /^\/api\/workshop\/undo$/, () => workshop.undo()],
     // What a big download (a 文件包, a mod) has got so far: the page shows it while installing.
-    ['GET', /^\/api\/workshop\/downloads$/, () => ({ downloads: workshop.downloads() })],
+    ['GET', /^\/api\/workshop\/downloads$/, downloadList],
+    ['POST', /^\/api\/workshop\/downloads\/assets\/(a-[\w-]+)\/(pause|resume)$/, ([ticket, action]) => assetJobs.control(ticket, action)],
+    // The whole install or update it is part of (下载列表): stopped; those that ended taken off the list (one, or all).
+    ['POST', /^\/api\/workshop\/downloads\/tasks\/([\w-]{1,40})\/cancel$/, ([ticket]) => workshop.cancelTask(ticket)],
+    ['POST', /^\/api\/workshop\/downloads\/clear$/, (_, body) => {
+      const ticket = typeof body?.ticket === 'string' ? body.ticket : null
+      if (!body?.assetsOnly) workshop.clearTasks(ticket)
+      assetJobs.clear(ticket)
+      return downloadList()
+    }],
     ['POST', /^\/api\/workshop\/downloads\/([0-9a-f]{16})\/cancel$/, ([id]) => workshop.cancelDownload(id)],
+    // 批量卸载: what uses each of { ids }, then those the player kept ticked out in one go.
+    ['POST', /^\/api\/workshop\/installed\/check$/, (_, body) => workshop.checkRemoval(body?.ids)],
+    ['POST', /^\/api\/workshop\/installed\/remove$/, (_, body) => workshop.removeSeveral(body?.ids)],
     ['DELETE', /^\/api\/workshop\/installed\/([\w.-]+)$/, ([id], body) => workshop.remove(id, { keep: body?.keep === true, choice: body?.choice ?? null })],
     // A mod's 开 / 关 and its place among its card's (plans/19 第八节 3).
     ['POST', /^\/api\/workshop\/mods\/([\w.-]+)$/, ([id], body) => workshop.setMod(id, { ...(typeof body?.enabled === 'boolean' ? { enabled: body.enabled } : {}), move: Number(body?.move) || 0, choice: body?.choice ?? null, confirmMore: body?.confirmMore === true })],

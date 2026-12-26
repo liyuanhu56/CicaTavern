@@ -10,14 +10,16 @@ import { replaceMacros } from './prompt.mjs'
 import { assembleTask } from './task-asks.mjs'
 import { newId } from './store.mjs'
 import { withoutHidden } from './recap.mjs'
-import { MEMORY_DEFAULTS } from './context.mjs'
+import { cleanStory, hasUnparsedAudience, mergeModelStory, parseStoryLine, storyLabel, storyVisible, STORY_HINT } from './memory-story.mjs'
+import { MAX_ENTRIES, stampMemory } from './memory-snapshot.mjs'
+import { KIND_LABELS } from './memory-recall.mjs'
+export { KIND_LABELS, RECALL_MAX, bigrams, recallKey, recallEntries, memoryText } from './memory-recall.mjs'
 
 // settings.memory is cleaned where the settings are (context.mjs cleanMemory, which the launcher's store loads).
 export { cleanMemory, MEMORY_DEFAULTS } from './context.mjs'
 
 export const KINDS = ['person', 'event', 'thing', 'promise']
 /** The four kinds as the model writes and the page shows them. */
-export const KIND_LABELS = Object.freeze({ person: '人物', event: '事件', thing: '物品与地点', promise: '约定与伏笔' })
 const KIND_WORDS = [
   [/^(人物|角色|人)$/, 'person'],
   [/^(事件|经历|经过|事)$/, 'event'],
@@ -25,21 +27,21 @@ const KIND_WORDS = [
   [/^(约定与伏笔|约定和伏笔|约定|伏笔|承诺|悬念|线索)$/, 'promise'],
 ]
 const REMOVE_WORD = /^(删除|删去|移除|作废)$/
+// A line under an entry's title: it takes the place of the numbered entries the request showed (bookFor, condenseRequest).
+const MERGE_LINE = /^[-*•]?\s*[@＠]\s*合并\s*[:：]?\s*((?:[#＃]?\s*\d+[\s,，、;；和]*)+)$/
 
-// A book of this many entries at most (a few hundred is tens of KB on each snapshot).
-export const MAX_ENTRIES = 300
+// A book of this many entries at most (a thousand is about a MB on each snapshot: memory-write.mjs thinSnapshots).
+export { MAX_ENTRIES }
 const TITLE_MAX = 40
 const TEXT_MAX = 600
 const KEYS_MAX = 12
-// Entries one turn recalls at most, besides the characters of settings.memory.budget.
-export const RECALL_MAX = 8
 // One tidy reads this many turns at most: the first on a long story its latest ones; one behind (tidies that failed,
 // 边玩边整理 off for a while) the oldest it has not read, and the next ones go on from there until it is caught up.
 export const TIDY_FIRST_MAX = 30
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 
-const titleKey = title => String(title ?? '').replace(/\s+/g, '').toLowerCase()
+export const titleKey = title => String(title ?? '').replace(/\s+/g, '').toLowerCase()
 const splitKeys = text =>
   String(text ?? '')
     .split(/[,，、;；/]/)
@@ -47,13 +49,16 @@ const splitKeys = text =>
     .filter(key => key && key.length <= 30)
 
 /** An entry as the book keeps it, or null when it has no title or text. */
-export function cleanEntry(raw, { keepId = true } = {}) {
+export function cleanEntry(raw, { keepId = true, archive = false } = {}) {
   if (!isObject(raw)) return null
-  const title = String(raw.title ?? '').trim().slice(0, TITLE_MAX)
-  const text = String(raw.text ?? '').trim().slice(0, TEXT_MAX)
+  const cut = (text, max) => archive ? text : text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '')
+  const title = cut(String(raw.title ?? '').trim(), TITLE_MAX)
+  const text = cut(String(raw.text ?? '').trim(), TEXT_MAX)
   if (!title || !text) return null
-  const keys = [...new Set((Array.isArray(raw.keys) ? raw.keys.map(String) : splitKeys(raw.keys)).map(key => key.trim()).filter(key => key && titleKey(key) !== titleKey(title)))].slice(0, KEYS_MAX)
+  const keys = [...new Set((Array.isArray(raw.keys) ? raw.keys.map(String) : splitKeys(raw.keys)).map(key => cut(key.trim(), 100)).filter(key => key && titleKey(key) !== titleKey(title)))].slice(0, KEYS_MAX)
   const entry = { id: keepId && typeof raw.id === 'string' && /^[\w-]{1,64}$/.test(raw.id) ? raw.id : newId(), kind: KINDS.includes(raw.kind) ? raw.kind : 'event', title, keys, text }
+  const story = cleanStory(raw.story)
+  if (story) entry.story = story
   const turn = value => (Number.isInteger(value) && value >= 0 ? value : undefined)
   if (turn(raw.from) !== undefined) entry.from = raw.from
   if (turn(raw.to) !== undefined) entry.to = Math.max(raw.to, entry.from ?? 0)
@@ -64,7 +69,7 @@ export function cleanEntry(raw, { keepId = true } = {}) {
 }
 
 // One entry's first line: [类别] 标题 | 关键词, tolerant of the brackets, list marks and bold a model adds.
-const HEADER = /^(?:[-*>•]\s*)?\**\s*[[【［]\s*([^\]】］]{1,8}?)\s*[\]】］]\s*\**\s*(.*)$/
+const HEADER = /^(?:[-*>•]\s*)?\**\s*(?:#\d+\s*)?[[【［]\s*([^\]】］]{1,8}?)\s*[\]】］]\s*\**\s*(.*)$/
 
 /**
  * The entries a reply wrote in its <记忆条目> block (the last one), one per [类别] line with its
@@ -82,7 +87,19 @@ export function parseEntries(reply) {
   const removed = []
   let current = null
   const finish = () => {
-    if (current?.title && current.lines.length) entries.push({ kind: current.kind, title: current.title, keys: current.keys, text: current.lines.join('\n') })
+    if (current?.title && current.lines.length) {
+      const { kind, title, keys } = current
+      const merges = []
+      const lines = current.lines.filter(line => {
+        const found = MERGE_LINE.exec(line)
+        if (found) merges.push(...found[1].match(/\d+/g).map(Number))
+        return !found
+      })
+      const parsed = lines.length ? parseStoryLine(lines[0]) : null
+      const story = parsed ?? (lines.length && hasUnparsedAudience(lines[0]) ? { knownBy: [] } : undefined)
+      if (parsed) lines.shift()
+      if (lines.length) entries.push({ kind, title, keys, text: lines.join('\n'), ...(story ? { story } : {}), ...(merges.length ? { merges } : {}) })
+    }
     current = null
   }
   for (const raw of text.split(/\r?\n/)) {
@@ -96,7 +113,7 @@ export function parseEntries(reply) {
       finish()
       const [title = '', keys = ''] = header[2].replace(/\*+$/, '').split(/\s*[|｜]\s*/)
       const cleanTitle = title.replace(/^\**|\**$/g, '').trim()
-      if (kind) current = { kind, title: cleanTitle.slice(0, TITLE_MAX), keys: splitKeys(keys), lines: [] }
+      if (kind) current = { kind, title: cleanTitle.slice(0, TITLE_MAX).replace(/[\uD800-\uDBFF]$/, ''), keys: splitKeys(keys), lines: [] }
       else if (cleanTitle) removed.push(cleanTitle)
       continue
     }
@@ -110,26 +127,56 @@ export function parseEntries(reply) {
  * The book after a model's notes: an entry under a title already there takes its place (same id,
  * pinned kept), a new title is added, a removed one goes. Entries the player wrote or changed
  * (`edited`) stay as they are. `locate` gives each changed entry its source turns.
+ *
+ * An entry with `merges` takes the place of the ones it numbers in `notes.refs` (the ids the request showed in full):
+ * they go only once it is in, so a merge that cannot be written loses nothing.
  */
-export function mergeEntries(entries, notes, { locate = () => ({}) } = {}) {
+export function mergeEntries(entries, notes, { locate = () => ({}), blocked = [], stats = {} } = {}) {
   if (!notes) return entries
   const gone = new Set((notes.removed ?? []).map(titleKey))
-  const book = entries.filter(entry => entry.edited || !gone.has(titleKey(entry.title)))
-  for (const note of notes.entries ?? []) {
+  const protectedEntry = entry => !storyVisible(entry.story) || entry.edited || entry.pinned || entry.source === 'plugin'
+  const unique = key => entries.filter(e => titleKey(e.title) === key).length === 1
+  const book = entries.filter(entry => protectedEntry(entry) || !gone.has(titleKey(entry.title)) || !unique(titleKey(entry.title)))
+  const refs = notes.refs ?? []
+  const shown = new Set(refs)
+  // Merges first: the room they make is there for the new ones.
+  for (const note of [...(notes.entries ?? [])].sort((a, b) => Number(Boolean(b.merges)) - Number(Boolean(a.merges)))) {
     const fresh = cleanEntry({ ...note, from: undefined, to: undefined }, { keepId: false })
     if (!fresh) continue
-    const at = book.findIndex(entry => titleKey(entry.title) === titleKey(fresh.title))
-    if (at >= 0 && book[at].edited) continue
+    const key = titleKey(fresh.title)
+    const matches = book.filter(e => titleKey(e.title) === key)
+    if (blocked.some(e => titleKey(e.title) === key) || matches.length > 1 ||
+        matches.some(e => e.edited || e.source === 'plugin' || e.kind !== fresh.kind)) continue
+    const at = book.indexOf(matches[0])
+    const sources = new Set((note.merges ?? []).map(number => refs[number - 1]).filter(Boolean))
+    const merging = book.filter(e => sources.has(e.id) && !protectedEntry(e))
+    // Nothing left of what it was made from (a number made up, an entry changed meanwhile), or its title is another
+    // entry's whose text the model has not seen: not written, and nothing goes.
+    if (note.merges && (merging.length < 1 || (at >= 0 && (!shown.has(book[at].id) || book[at].pinned)))) continue
+    if (at < 0 && !merging.length && book.length >= MAX_ENTRIES) {
+      stats.skipped = (stats.skipped ?? 0) + 1
+      continue
+    }
     const merged = at >= 0 ? { ...book[at], kind: fresh.kind, keys: fresh.keys, text: fresh.text } : fresh
-    const found = locate(merged)
+    const story = mergeModelStory(book[at]?.story, fresh.story)
+    if (story) merged.story = story
+    else delete merged.story
+    const spans = merging.length ? [...merging, ...(at >= 0 ? [book[at]] : [])].filter(e => e.from !== undefined) : []
+    const found = !merging.length ? locate(merged)
+      : spans.length ? { from: Math.min(...spans.map(e => e.from)), to: Math.max(...spans.map(e => e.to ?? e.from)) } : {}
     if (found.from !== undefined) Object.assign(merged, { from: found.from, to: found.to })
-    if (at >= 0) book[at] = merged
-    else book.push(merged)
-  }
-  // Too many: the oldest notes the player has not pinned or written go first.
-  while (book.length > MAX_ENTRIES) {
-    const drop = book.findIndex(entry => !entry.pinned && !entry.edited)
-    book.splice(drop < 0 ? 0 : drop, 1)
+    // Include the revision metadata that the host will stamp, not just plain text.
+    const stamped = stampMemory({ ...merged, source: 'compaction' }, [book[at]], fresh.id, new Date().toISOString())
+    if (Buffer.byteLength(JSON.stringify(stamped)) > 4096 || fresh.text !== String(note.text ?? '').trim()) {
+      stats.shortened = true
+      continue
+    }
+    if (at >= 0 && !merging.length && JSON.stringify(merged) === JSON.stringify(book[at])) continue
+    const target = at >= 0 ? book[at].id : null
+    // A merged one stands where the first of its sources stood.
+    const place = at >= 0 ? at : merging.length ? book.indexOf(merging[0]) : book.length
+    book.splice(place, at >= 0 ? 1 : 0, merged)
+    for (const source of merging) if (source.id !== target) book.splice(book.indexOf(source), 1)
   }
   return book
 }
@@ -186,99 +233,13 @@ export function placeEntries(turns, range) {
   }
 }
 
-/**
- * The snapshot in force on `path`: the latest written on it (a compaction point's or a reply's),
- * with `nodeId` where it is kept, or null.
- */
-export function memoryOf(path) {
-  for (let i = path.length - 1; i >= 0; i--) {
-    const node = path[i]
-    const own = node.memory
-    const compacted = node.compaction?.memory
-    const snapshot = own && compacted ? (String(own.at) > String(compacted.at) ? own : compacted) : own ?? compacted
-    if (snapshot) return { ...snapshot, nodeId: node.id, onCompaction: snapshot === compacted }
-  }
-  return null
-}
+export { memoryOf } from './memory-snapshot.mjs'
 
 /** A snapshot as nodes keep it. */
 export function snapshotOf(entries, { turns, model = null, by }) {
   return { entries, turns, at: new Date().toISOString(), model, by }
 }
 
-// Pairs of characters too common to say what a text is about.
-const COMMON = new Set(
-  '的是 一个 我们 你们 他们 她们 自己 什么 没有 这个 那个 这样 那样 已经 还是 就是 不是 可以 知道 时候 现在 然后 因为 所以 但是 如果 一下 一样 一起 起来 出来 过来 回来 下来 这里 那里 怎么 为什么 不会 不要 一点 有点 觉得 看着 说道 轻轻 微微 似乎 仿佛 只是 还有 一边 声音 目光 眼睛 东西 事情'.split(/\s+/),
-)
-const HAN = /[㐀-鿿]/
-
-/** The distinct pairs of Chinese characters in `text`, the common ones left out. */
-export function bigrams(text) {
-  const pairs = new Set()
-  const chars = [...String(text ?? '')]
-  for (let i = 0; i < chars.length - 1; i++) {
-    if (!HAN.test(chars[i]) || !HAN.test(chars[i + 1])) continue
-    const pair = chars[i] + chars[i + 1]
-    if (!COMMON.has(pair)) pairs.add(pair)
-  }
-  return pairs
-}
-
-/**
- * What this turn recalls from `snapshot`: entries from turns up to `compactedTurns` (the ones
- * before that are out of the model's context), not recalled since that compaction (`recalled`,
- * ids). Pinned entries first; then those whose title or keys `scanText` names (the more the
- * earlier, then the newer); then, among the rest, those sharing at least three uncommon pairs of
- * characters with `focusText` (the input and the reply before it). Within `budget` characters and
- * RECALL_MAX entries, one kind at most half the budget while others are waiting.
- */
-export function recallEntries(snapshot, { compactedTurns, recalled = new Set(), scanText = '', focusText = '', budget = MEMORY_DEFAULTS.budget }) {
-  if (!snapshot?.entries?.length || !(compactedTurns > 0)) return []
-  const pool = snapshot.entries.filter(entry => (entry.from ?? 0) <= compactedTurns && !recalled.has(entry.id))
-  if (!pool.length) return []
-  const scan = String(scanText).toLowerCase()
-  // How many entries hold a pair: a pair most of the book shares says nothing about one of them.
-  const pairsOf = new Map(pool.map(entry => [entry, bigrams(`${entry.title} ${(entry.keys ?? []).join(' ')} ${entry.text}`)]))
-  const spread = new Map()
-  for (const pairs of pairsOf.values()) for (const pair of pairs) spread.set(pair, (spread.get(pair) ?? 0) + 1)
-  const rare = Math.max(1, Math.floor(pool.length * 0.2))
-  const focus = bigrams(focusText)
-  const scored = pool.map(entry => {
-    const hits = keysOf(entry).filter(key => scan.includes(key)).length
-    const shared = hits ? 0 : [...pairsOf.get(entry)].filter(pair => focus.has(pair) && spread.get(pair) <= rare).length
-    return { entry, hits, shared }
-  })
-  const ordered = [
-    ...scored.filter(item => item.entry.pinned),
-    ...scored.filter(item => !item.entry.pinned && item.hits > 0).sort((a, b) => b.hits - a.hits || (b.entry.to ?? 0) - (a.entry.to ?? 0)),
-    ...scored.filter(item => !item.entry.pinned && !item.hits && item.shared >= 3).sort((a, b) => b.shared - a.shared),
-  ]
-  const kinds = new Set(ordered.map(item => item.entry.kind))
-  const half = Math.floor(budget / 2)
-  const picked = []
-  const perKind = {}
-  let used = 0
-  for (const { entry } of ordered) {
-    const size = entry.title.length + entry.text.length + 8
-    if (picked.length >= RECALL_MAX || used + size > budget) continue
-    if (!entry.pinned && kinds.size > 1 && (perKind[entry.kind] ?? 0) + size > half) continue
-    picked.push(entry)
-    used += size
-    perKind[entry.kind] = (perKind[entry.kind] ?? 0) + size
-  }
-  return picked
-}
-
-/** The <往事> block body: the recalled entries as the turn's message carries them. */
-export function memoryText(entries) {
-  if (!entries.length) return ''
-  return [
-    '以下是更早剧情里和这一轮有关的记忆（那部分对话已经收起，模型看不到原文）。用来保持前后一致，不要复述，也不要提到这份记录。',
-    ...entries.map(entry => `【${KIND_LABELS[entry.kind]}｜${entry.title}】${entry.text}`),
-  ].join('\n')
-}
-
-/** Entries the player messages since the last compaction on `path` recalled (their ids). */
 export function recalledSince(path) {
   const ids = new Set()
   const start = path.findLastIndex(node => node.compaction) + 1
@@ -295,20 +256,138 @@ const FORMAT = `格式：每条第一行是「[类别] 标题 | 关键词」，�
 - 类别只用这四种：人物、事件、物品与地点、约定与伏笔。
 - 标题简短，一件事一个标题。关键词写这件事以后在对话里会怎么被提到：人名、别名、称呼、地名、物品名，用逗号隔开。
 - 正文写具体的事实：发生了什么、说过的原话、约定、物品的来历和去向、地点的样子，一两句到一小段，不超过 150 字。
-- 不要记变量和数值（好感度、金钱、物品数量这些另有记录），不要记文风，不要评论。`
+- 不要记变量和数值（好感度、金钱、物品数量这些另有记录），不要记文风，不要评论。
+${STORY_HINT}`
 
 /** The existing book for the model: titles, with the people's entries in full (they are rewritten as they change). */
 function existingNote(entries) {
+  // Made for this tidy already (bookFor).
+  if (!Array.isArray(entries)) return entries.text
+  entries = entries.filter(entry => storyVisible(entry.story))
   if (!entries.length) return '记忆簿现在是空的。'
   const people = entries.filter(entry => entry.kind === 'person')
   const others = entries.filter(entry => entry.kind !== 'person')
   return [
     '记忆簿里已经有这些条目（同一件事沿用原标题，写出来就整条替换；没有变化的不用再写；已经不成立的写一行「[删除] 标题」）：',
-    ...people.map(entry => `[人物] ${entry.title} | ${(entry.keys ?? []).join(', ')}\n${entry.text}`),
-    others.length ? `其他条目的标题：${others.map(entry => `[${KIND_LABELS[entry.kind]}] ${entry.title}`).join('；')}` : '',
+    ...people.map(entry => `[人物] ${entry.title} | ${(entry.keys ?? []).join(', ')}\n${storyLabel(entry.story)}${entry.text}`),
+    others.length ? `其他条目的标题：${others.map(entry => `${storyLabel(entry.story)}[${KIND_LABELS[entry.kind]}] ${entry.title}`).join('；')}` : '',
   ]
     .filter(Boolean)
     .join('\n')
+}
+
+// Entries a tidy may merge away: what the model may read, and neither the player's own nor a plugin's.
+const mergeable = entry => storyVisible(entry.story) && !entry.edited && !entry.pinned && entry.source !== 'plugin'
+const numbered = (entry, number) => `#${number} [${KIND_LABELS[entry.kind]}] ${entry.title} | ${(entry.keys ?? []).join(', ')}\n${storyLabel(entry.story)}${entry.text}`
+
+// From this many entries on, a tidy also looks at this many of the old ones, a different lot each time.
+const REVIEW_FROM = 40
+const REVIEW_EACH = 20
+// More people than this: only those these turns name are given in full (the rest by title), the request stays short.
+const PEOPLE_FULL = 40
+
+/**
+ * The book for one 边玩边整理 of `turns`: as existingNote gives it, and from REVIEW_FROM entries on, a few old ones in
+ * full and by number, to be merged where they are over or say the same. → { text, refs } (refs: the ids by number).
+ */
+export function bookFor(entries, turns, seed = 0) {
+  const visible = entries.filter(entry => storyVisible(entry.story))
+  if (visible.length < REVIEW_FROM) return { text: existingNote(entries), refs: [] }
+  const story = turns.map(item => `${item.user}\n${item.reply}`).join('\n').toLowerCase()
+  const named = entry => keysOf(entry).some(key => story.includes(key))
+  const people = visible.filter(entry => entry.kind === 'person')
+  const full = people.length > PEOPLE_FULL ? people.filter(named).slice(0, PEOPLE_FULL) : people
+  const old = visible.filter(entry => entry.kind !== 'person' && mergeable(entry)).sort((a, b) => (a.from ?? 0) - (b.from ?? 0))
+  const lots = Math.ceil(old.length / REVIEW_EACH)
+  const lot = lots ? seed % lots : 0
+  const review = old.slice(lot * REVIEW_EACH, (lot + 1) * REVIEW_EACH)
+  const shown = [...full, ...review]
+  const inFull = new Set(shown)
+  const others = visible.filter(entry => !inFull.has(entry))
+  const text = [
+    '记忆簿里已经有这些条目（同一件事沿用原标题，写出来就整条替换；没有变化的不用再写；已经不成立的写一行「[删除] 标题」）：',
+    ...full.map((entry, index) => numbered(entry, index + 1)),
+    others.length ? `其他条目的标题：${others.map(entry => `${storyLabel(entry.story)}[${KIND_LABELS[entry.kind]}] ${entry.title}`).join('；')}` : '',
+    review.length ? `下面是一些较早的条目，顺便看看有没有该合并的：说的是同一件事的、一件事分成好几条的、已经了结或被后来的事取代的，合并成一条。各自独立、以后还可能单独提到的不要动，没有该合并的就不管。\n${MERGE_HOW}` : '',
+    ...review.map((entry, index) => numbered(entry, full.length + index + 1)),
+  ]
+  return { text: text.filter(Boolean).join('\n'), refs: shown.map(entry => entry.id) }
+}
+
+const MERGE_HOW = `合并的写法：写一条新条目，标题下一行写「@合并 #编号 #编号」，列出被它代替的条目，再下一行起写正文。例如：
+[事件] 渡口风波 | 渡口, 船夫, 失窃
+@合并 #3 #5
+船夫的船被偷，三天后在下游找到，偷船的是他侄子。
+被代替的条目会自动去掉，不用再写「[删除]」。正文要留住还有用的事实：结果、原话、约定、物品现在在谁手里。`
+
+/** 合并条目: this many entries at most are read in one call, and none of them is cut from its kind and its time. */
+export const CONDENSE_EACH = 50
+
+/**
+ * How a book of `entries` comes to `target`: the ones that can be merged in lots of CONDENSE_EACH (by kind, then in
+ * story order), each with how many are to be left of it. → { lots: [{ entries, keep }], kept, least }: `kept` the ones
+ * no merge may touch, `least` the smallest number that can be asked for.
+ */
+export function condensePlan(entries, target) {
+  const free = entries.filter(mergeable)
+  const kept = entries.length - free.length
+  const least = kept + Math.min(free.length, KINDS.filter(kind => free.some(entry => entry.kind === kind)).length)
+  const lots = []
+  for (const kind of KINDS) {
+    const own = free.filter(entry => entry.kind === kind).sort((a, b) => (a.from ?? 0) - (b.from ?? 0))
+    const count = Math.ceil(own.length / CONDENSE_EACH)
+    for (let i = 0; i < count; i++) lots.push({ entries: own.slice(Math.round((i * own.length) / count), Math.round(((i + 1) * own.length) / count)) })
+  }
+  const share = free.length ? Math.max(0, target - kept) / free.length : 1
+  for (const lot of lots) lot.keep = Math.min(lot.entries.length, Math.max(1, Math.floor(lot.entries.length * share)))
+  // Rounded down each: what is left over goes to the lots that lose the most.
+  let spare = target - kept - lots.reduce((sum, lot) => sum + lot.keep, 0)
+  for (const lot of [...lots].sort((a, b) => (b.entries.length - b.keep) - (a.entries.length - a.keep))) {
+    if (spare <= 0) break
+    if (lot.keep < lot.entries.length) { lot.keep++; spare-- }
+  }
+  return { lots: lots.filter(lot => lot.keep < lot.entries.length), kept, least }
+}
+
+/** The merges a reply wrote for a lot, up to how few it is to come to: a model that merges on and on is not followed. */
+export function mergesWithin(notes, lot) {
+  let left = lot.entries.length
+  const gone = new Set()
+  return notes.filter(note => {
+    const sources = [...new Set(note.merges ?? [])].filter(number => number >= 1 && number <= lot.entries.length && !gone.has(number))
+    if (sources.length < 2 || left <= lot.keep || left - sources.length + 1 < Math.floor(lot.keep * 0.8)) return false
+    left -= sources.length - 1
+    for (const number of sources) gone.add(number)
+    return true
+  })
+}
+
+/** 合并条目, one lot of it: { system, user }. The numbers are the lot's own, from 1. */
+export function condenseRequest(names, entries, keep) {
+  return {
+    system: replaceMacros('你在帮一部长篇互动小说精简「记忆簿」：把相关的旧条目合并起来，条目变少，事实尽量不丢。只整理，不续写，不评论，不添加条目里没有的事。', names),
+    user: replaceMacros(
+      `下面是记忆簿里的 ${entries.length} 条，合并之后大约留 ${keep} 条。
+
+${entries.map((entry, index) => numbered(entry, index + 1)).join('\n')}
+
+怎么合并：
+- 先并说同一件事的、前后相连的、已经了结或被后来的事取代的；还不够，再把同一段剧情、同一个地方的小事并成一条。
+- 不同的主要人物不要并成一条；很少出现的路人可以并成「某地的几个人」这样一条。
+- 还没了结的约定和伏笔、角色现在的状态和关系，尽量原样留着。
+- 标题要能看出合并后说的是什么；关键词收全各条里的人名、别名、地名和物品名，最多 12 个。
+- 正文不超过 400 字。
+- 只写合并出来的新条目。没有列进「@合并」的条目会原样保留，不用再写一遍。
+
+${MERGE_HOW}
+
+类别只用这四种：人物、事件、物品与地点、约定与伏笔。
+${STORY_HINT}
+
+${PLACED}`,
+      names,
+    ),
+  }
 }
 
 // Where the entries go, said in the format when a preset's asks take the place of the words that said it (plans/57).
@@ -387,10 +466,10 @@ export function memoryWorldFile(entries, name) {
           key: [entry.title, ...(entry.keys ?? [])],
           keysecondary: [],
           comment: `${KIND_LABELS[entry.kind]}｜${entry.title}`,
-          content: entry.text,
-          constant: entry.pinned === true,
+          content: storyLabel(entry.story) + entry.text,
+          constant: storyVisible(entry.story) && entry.pinned === true,
           selective: true,
-          disable: false,
+          disable: !storyVisible(entry.story),
           order: 100,
           position: 0,
         },

@@ -108,6 +108,18 @@ export function createFrameStorage(dir, { read = readFile, write = writeJson } =
   const answer = data => ({ data: Object.fromEntries(data), room: Math.max(0, FRAME_OWNER_CHARS - storageChars(data)) })
 
   return {
+    // Read only the one chat, within one owner queue turn. No full export, duplicate usage measurement
+    // or re-encoding other chats just to invoke the hook. A damaged store still stops the turn's hooks.
+    async hookSnapshot(id, chat) {
+      const owner = 'plugin:' + id
+      return inTurn(owner, async () => {
+        if (gone.has(owner)) throw Object.assign(new Error('Plugin removed'), { status: 410 })
+        const batch = await readBatch(owner)
+        const items = new Map()
+        for (const [cid, key, value] of batch?.rows ?? []) if (cid === chat) items.set(key, value)
+        return { local: Object.fromEntries(await readOwn(owner)), chat: items }
+      })
+    },
     // Same owner queue and atomic rename as legacy writes. A failed batch never changes either store.
     async plugin(id, chat, request, { admin = false, verify } = {}) {
       const owner = `plugin:${id}`
@@ -201,6 +213,20 @@ export function createFrameStorage(dir, { read = readFile, write = writeJson } =
           for (const name of await readdir(dir).catch(() => [])) if (name.startsWith(asideOf(owner))) await rm(path.join(dir, name), { force: true })
         }
       })
+    },
+    /**
+     * Its owner put in the bin (changes.mjs): `move` takes its file away in the owner's own turn; what is still on its
+     * way to it is dropped, as after `forget`.
+     */
+    putAway: (owner, move) => {
+      if (!usableOwner(owner)) return Promise.resolve()
+      gone.add(owner)
+      return inTurn(owner, move)
+    },
+    /** And back from it: `move` puts the file where it was. */
+    bringBack: (owner, move) => {
+      if (!usableOwner(owner)) return Promise.resolve()
+      return inTurn(owner, move).finally(() => gone.delete(owner))
     },
     /** An owner key in use again (a global script imported under a name one deleted had): its saves are kept again. */
     again: owner => {

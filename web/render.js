@@ -3,13 +3,14 @@
 // `allow-scripts` and, except for a card the player trusts (frame-trust.js, asked
 // for in 卡片界面权限), never `allow-same-origin`, so card code runs in an
 // opaque origin: it cannot read this page, its storage, or call the local API.
-import { applyScripts, HTML_LIKE, PLACEMENT } from './shared/regex.js'
+import { applyScripts, fencedBlocks, fenceSource, HTML_LIKE, PLACEMENT } from './shared/regex.js'
 import { replaceVariableMacros, UPDATE_BLOCK } from './shared/vars.js'
 import { risuBlocks } from './shared/risu.js'
 import { CHOICES_BLOCK, REASONING, SELF_CHECK_BLOCK, TIME_BOX_BLOCK } from './shared/basic.js'
-import { frameKeys, frameShim, libraryTags, replaceViewportHeight } from './compat.js'
+import { frameKeys, frameLoaded, frameMade, frameShim, libraryTags, replaceViewportHeight } from './compat.js'
 import { mayUseIndexedDb } from './frame-idb.js'
 import { cardTrusted } from './frame-trust.js'
+import { readTheme, themeSheet } from './frame-theme.js'
 
 const PLACEHOLDER = /<StatusPlaceHolderImpl\s*\/>/i
 // Written here, not imported from shared/plot.js: this file loads with the page, and a new file is only served once the
@@ -30,9 +31,6 @@ const HIDDEN = [
 ]
 // Reasoning tags (<thinking>, <思考>…) are not among them: app.js folds those (思考中… while one is still open).
 const OPEN_HIDDEN = /<(state|update(?:variable)?|time_box|choices)>(?![\s\S]*<\/\1>)[\s\S]*$/i
-// Closed by as many backticks as it opened with, as Markdown does: a page in ```` may well hold a ``` of its own (a JS
-// string), which would otherwise cut it short.
-const FENCE = /(`{3,})([\w-]*)[^\n]*\n?([\s\S]*?)\1(?!`)/g
 // A chunk with any of these is shown in a frame of its own, styles kept (regex.js's trial shows it the same way). The
 // list lives in shared/regex.js, where the workshop's scan reads it too.
 export { HTML_LIKE }
@@ -49,7 +47,7 @@ export function nameMacros(text, names) {
 // So may the model's thinking (「结尾输出 <choices>…」): taken for a choices block, the mention would hide the story up to
 // the real </choices>, and the thinking's closing tag with it (the story then folded away under 思考中…).
 // REASONING first: its back references count its own groups from the start.
-const GUARDED = new RegExp(`${REASONING.source}|(?<fence>\`{3,})[\\s\\S]*?\\k<fence>(?!\`)|<script\\b[\\s\\S]*?<\\/script>`, 'gi')
+const GUARDED = new RegExp(`${REASONING.source}|${fenceSource()}|<script\\b[\\s\\S]*?<\\/script>`, 'gi')
 
 /** A fenced block of nothing but the story's bookkeeping (a model that fenced its update block): no page's, so it goes. */
 function onlyHidden(fence) {
@@ -335,32 +333,32 @@ export function segments(text) {
   // Text not yet split: a code block inside a block still open (a card's <details> folding its update block) stays
   // inside it, as the folded block's code, the way SillyTavern's Markdown shows it.
   let pending = ''
-  // A manual walk (not matchAll): a stretched fence moves the scan past itself, so the fences a page took in are
-  // never read as ones of their own.
-  const fence = new RegExp(FENCE.source, FENCE.flags)
-  for (let match; (match = fence.exec(text));) {
-    const before = text.slice(last, match.index)
-    const [, marks, lang, page] = match
-    let body = page
-    let end = match.index + match[0].length
+  for (const { index, end, lang, body: fenceBody } of fencedBlocks(text)) {
+    if (index < last) continue // a stretched page takes the fences it holds in: the scan goes on past them
+    const before = text.slice(last, index)
+    let body = fenceBody
+    let close = end
     const html = HTML_LIKE.test(body) || /^html?$/i.test(lang)
     if (html && scriptBalance(body) > 0) {
-      // The opening line (```html…) sits between the marks and the body; the closer is the marks again.
-      const head = match[0].length - 2 * marks.length - body.length
-      const closer = new RegExp(`${marks}(?!\`)`, 'g')
-      closer.lastIndex = end
-      for (let found; (found = closer.exec(text));) {
-        end = found.index + marks.length
-        const stretched = text.slice(match.index + marks.length + head, found.index)
+      // The page's own text can hold ``` where its script does (a guide string that shows the model an example
+      // block): the first closing fence would leave a <script> still open, and the frame's browser reads the rest
+      // of the page as script text and shows nothing. The browser ends a script at the first </script> there is,
+      // so the closer to take is the next one that brings the script tags back in balance.
+      const marks = /^`{3,}/.exec(text.slice(index))?.[0] ?? '```'
+      const lineEnd = text.indexOf('\n', index)
+      const opener = lineEnd < 0 ? end : lineEnd + 1
+      const later = new RegExp(`^ {0,3}${marks}(?!\`)`, 'gm')
+      later.lastIndex = end
+      for (let found; (found = later.exec(text));) {
+        const stretched = text.slice(opener, found.index)
         if (scriptBalance(stretched) <= 0) {
           body = stretched
+          close = found.index + found[0].length
           break
         }
       }
-      // The page takes the fences it stretched over in: the scan goes on past them.
-      fence.lastIndex = end
     }
-    last = end
+    last = close
     if (!html && openBlocks(pending + before) > 0) {
       pending += `${before}<pre><code>${escaped(body.replace(/\n$/, ''))}</code></pre>`
       continue
@@ -405,6 +403,11 @@ const heights = new Map() // content → last measured height, so re-renders do 
 // readable without the frame being made anew. A frame with scripts runs a listener for it (frameDocument's hello);
 // one with them off is this page's origin and is changed from here.
 const inkRule = color => `html,body{color:${color}}`
+// And the app's theme (frame-theme.js): the --cica-* variables in a <style data-at-theme>, and CicaTavern.ui.theme()
+// for a frame with scripts. Given and given again as the ink is.
+let themeGiven = null
+let themeNow = null
+const pageTheme = () => (themeNow = themeNow || readTheme())
 let inkGiven = ''
 let inkCheck = 0
 // The colour as last read, '' once anything that may change it changed: read for every frame made, straight after the
@@ -414,26 +417,39 @@ const pageInk = () => (inkNow = inkNow || getComputedStyle(document.documentElem
 function retellInk() {
   inkCheck = 0
   inkNow = ''
+  themeNow = null
   const color = pageInk()
-  if (color === inkGiven) return
+  const theme = pageTheme()
+  if (color === inkGiven && theme === themeGiven) return
   inkGiven = color
-  for (const frame of document.querySelectorAll('iframe.card-frame')) {
-    if (frame.dataset.scriptsOff === undefined) {
-      frame.contentWindow?.postMessage({ agentTavernInk: color }, '*')
-      continue
-    }
-    try {
-      const tag = frame.contentDocument?.querySelector('style[data-at-ink]')
-      if (tag) tag.textContent = inkRule(color)
-    } catch { /* not there yet */ }
+  themeGiven = theme
+  for (const frame of document.querySelectorAll('iframe.card-frame')) retellTheme(frame)
+}
+function retellTheme(frame) {
+  const color = pageInk()
+  const theme = pageTheme()
+  if ('away' in frame.dataset) return
+  if (frame.dataset.scriptsOff === undefined) {
+    frame.contentWindow?.postMessage({ agentTavernInk: color, agentTavernTheme: theme }, '*')
+    return
   }
+  try {
+    const page = frame.contentDocument
+    const put = (mark, css) => {
+      const tag = page?.querySelector(`style[${mark}]`)
+      if (tag) tag.textContent = css
+    }
+    put('data-at-ink', inkRule(color))
+    put('data-at-theme', themeSheet(theme))
+  } catch { /* not there yet */ }
 }
 if (typeof document !== 'undefined' && typeof MutationObserver !== 'undefined') {
   const later = () => {
     inkNow = ''
+    themeNow = null
     if (!inkCheck) inkCheck = requestAnimationFrame(retellInk)
   }
-  new MutationObserver(later).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-look-tone', 'class', 'style'] })
+  new MutationObserver(later).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-look-tone', 'data-style', 'data-t', 'class', 'style', 'lang'] })
   // Palettes are <style>s of the page's own (theme.js styleTag).
   if (document.head) new MutationObserver(later).observe(document.head, { childList: true, subtree: true, characterData: true })
   matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', later)
@@ -827,6 +843,8 @@ function frameDocument(body, id, context, key = '') {
     body = ''
   }
   const color = pageInk()
+  const theme = pageTheme()
+  if (context) context = { ...context, theme }
   // Tavern Helper's frame name: TH-message--<floor>--<n>.
   // 卡片界面代码 (@frame-ui in the card's world book): loaded by address into a message frame of that card whose HTML
   // names it, after the libraries it uses and before the frame's own scripts. The browser keeps one copy for them all.
@@ -861,7 +879,7 @@ function frameDocument(body, id, context, key = '') {
   // status bars do) is still its own page: the frame loads again with no new hello, so close says hello for it (and the
   // goodbye, which open erased, is listened for again). A page it goes on to has none of this: still emptied.
   const hello = scriptsOff ? '' : `<script${scriptsOff ? ` nonce="${nonce}"` : ''}>(()=>{const p=parent,d=document,c=d.close,say=m=>p.postMessage(Object.assign({agentTavernFrame:${JSON.stringify(id)},agentTavernKey:${JSON.stringify(key)}},m),'*'),bye=()=>say({bye:1});say({hello:1});addEventListener('pagehide',bye,true);d.close=function(){const r=c.apply(this,arguments);say({hello:1});addEventListener('pagehide',bye,true);return r};addEventListener('message',e=>{const k=e.source===p&&e.data&&e.data.agentTavernInk;if(typeof k==='string'&&/^[#\\w(),.%\\s/-]{1,80}$/.test(k)){const s=d.querySelector('style[data-at-ink]');if(s)s.textContent='html,body{color:'+k+'}'}})})()<\/script>`
-  const head = `${guard}${hello}<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><base target="_blank"><style>html,body{margin:0;padding:0;background:transparent;font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;overflow:hidden}</style><style data-at-ink>${inkRule(color)}</style>${compat}`
+  const head = `${guard}${hello}<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><base target="_blank"><style>html,body{margin:0;padding:0;background:transparent;font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;overflow:hidden}</style>${context?.fullPage ? '<style>html{height:100%;overflow:auto}body{min-height:100%;overflow:visible}</style>' : ''}<style data-at-ink>${inkRule(color)}</style><style data-at-theme>${themeSheet(theme)}</style>${compat}`
   // A full document only when it opens with <html> (after a doctype or comments): one written inside a script's
   // string (a card's export that opens a window) is not where the stand-in goes.
   const opening = FULL_DOCUMENT.exec(body)
@@ -929,8 +947,14 @@ export function htmlFrame(body, context = null) {
   // <meta refresh>, a link that loads in it) has the same window but not the key: the bridge does not answer it.
   const key = randomKey()
   frameKeys.set(frame, key)
+  frameMade(frame)
   // Scripts off: nothing in it listens, so it is told nothing and asks for nothing (compat.js frameListens).
   if (off) frame.dataset.scriptsOff = ''
+  // A theme switched while the frame was loading came before anything in it listened.
+  const madeWith = { color: pageInk(), theme: pageTheme() }
+  frame.addEventListener('load', () => {
+    if (madeWith.color !== pageInk() || madeWith.theme !== pageTheme()) retellTheme(frame)
+  }, { once: true })
   frame.srcdoc = frameDocument(body, id, context, key)
   if (off) {
     inertSources.set(frame, body)
@@ -1059,7 +1083,72 @@ const TRUST_KEY = 'agentTavernTrustedRegex'
 // Not read yet, or not read at all: nothing is trusted (fails closed) and everything asks.
 let trustMarks = null
 const setOf = list => new Set(Array.isArray(list) ? list : [])
+// Real workshop plugins only. A missing writer or a chat-only exception
+// remains browser-local, as do regex sets and presets.
+const deviceKey = key => /^plugin:[a-zA-Z0-9_-]{1,64}$/.test(key) && !['plugin:unknown', 'plugin:unknown-globals'].includes(key)
+function browserChoices() {
+  try {
+    const kept = JSON.parse(localStorage.getItem(TRUST_KEY) ?? '{}')
+    return kept && typeof kept === 'object' && !Array.isArray(kept) ? kept : {}
+  } catch {
+    return {}
+  }
+}
+
+let device = null
+function acceptDeviceRecord(record) {
+  if (!Number.isSafeInteger(record?.revision) || record.revision < 1 || !record.choices ||
+      typeof record.choices !== 'object' || Array.isArray(record.choices)) throw new Error('INVALID_TRUST_RECORD')
+  // An earlier refresh may arrive after the user has taken a decision back.
+  if (record.revision >= device.revision) {
+    device.ready = true
+    device.choices = record.choices
+    device.revision = record.revision
+  }
+}
+
+// Wait for the atomic save before applying a grant. Do not retry a user's
+// decision automatically: a later explicit revocation must win.
+function changeDeviceChoice(key, print) {
+  // A takedown redraws synchronously. Don't let a pending save (or an
+  // overlapping refresh) make the revoked plugin run in the meantime.
+  if (print === null) device.revoking.set(key, save)
+  async function save() {
+    try {
+      acceptDeviceRecord(await device.write({ key, print }))
+      return true
+    } catch {
+      device.failed()
+      return false
+    } finally {
+      if (device.revoking.get(key) === save) device.revoking.delete(key)
+    }
+  }
+  device.queue = device.queue.then(save, save)
+  return device.queue
+}
+
 export const regexTrust = {
+  useDevice(write, failed) {
+    if (!device) device = { write, failed, revision: 0, choices: {}, revoking: new Map(), queue: Promise.resolve() }
+  },
+  async restoreDevice(record, current = () => true) {
+    if (!device) return true
+    try {
+      if (record?.revision === 0 && !device.revision) {
+        const migrate = Object.fromEntries(Object.entries(browserChoices()).filter(([key, print]) =>
+          deviceKey(key) && typeof print === 'string' && /^[a-f0-9]{64}$/.test(print)))
+        record = await device.write({ migrate })
+        if (!current()) return false
+      }
+      acceptDeviceRecord(record)
+      return true
+    } catch {
+      if (current()) device.ready = false
+      return false
+    }
+  },
+  deviceRevision: () => device ? (device.ready ? device.revision : 0) : null,
   /** The marks the server gave (null: not read, or could not be). */
   setMarks(marks) {
     trustMarks = marks && Array.isArray(marks.blocked) && Array.isArray(marks.reviewed)
@@ -1071,41 +1160,50 @@ export const regexTrust = {
    * Why a file is held now, or null when it is not: 'unknown' (the marks not read), 'broken', 'blocked', 'unread',
    * 'adult', 'abyss'. 'gone' is not held: it is asked about.
    */
-  why(print) {
+  why(print, key) {
     if (!trustMarks) return 'unknown'
     if (trustMarks.broken) return 'broken'
     if (trustMarks.blocked.has(print)) return 'blocked'
     if (trustMarks.unread.has(print)) return 'unread'
     if (trustMarks.adultOff.has(print)) return 'adult'
     if (trustMarks.abyssOff.has(print)) return 'abyss'
+    if (device && !device.ready && deviceKey(key)) return 'device'
     return null
   },
   /** Whether a file was taken down as malicious (or the marks are not known). */
   blocked: print => !trustMarks || trustMarks.blocked.has(print),
   /** Whether a file is held for now (why() says why). */
-  held(print) {
-    return this.why(print) !== null
+  held(print, key) {
+    return this.why(print, key) !== null
   },
   /** Whether a file came from a third-party source the player removed: asked about before it is trusted. */
   gone: print => Boolean(trustMarks && trustMarks.gone.has(print)),
   /** Whether a file is an official one, reviewed (not when the marks are not known): anything else asks before trusting. */
   reviewed: print => Boolean(trustMarks && !trustMarks.broken && typeof print === 'string' && trustMarks.reviewed.has(print)),
   all() {
-    try {
-      const kept = JSON.parse(localStorage.getItem(TRUST_KEY) ?? '{}')
-      return kept && typeof kept === 'object' && !Array.isArray(kept) ? kept : {}
-    } catch {
-      return {}
-    }
+    const kept = browserChoices()
+    if (!device) return kept
+    for (const key of Object.keys(kept)) if (deviceKey(key)) delete kept[key]
+    const result = { ...kept, ...device.choices }
+    for (const key of device.revoking.keys()) delete result[key]
+    return result
   },
   trusted(key, print) {
-    return typeof print === 'string' && print !== '' && !this.held(print) && this.all()[key] === print
+    if (typeof print !== 'string' || !print || this.held(print, key)) return false
+    if (device && deviceKey(key)) return !device.revoking.has(key) && device.choices[key] === print
+    return browserChoices()[key] === print
   },
   trust(key, print) {
-    if (typeof print === 'string' && print) localStorage.setItem(TRUST_KEY, JSON.stringify({ ...this.all(), [key]: print }))
+    if (typeof print !== 'string' || !print) return
+    if (device && deviceKey(key)) {
+      if (this.held(print, key)) return
+      return changeDeviceChoice(key, print)
+    }
+    localStorage.setItem(TRUST_KEY, JSON.stringify({ ...browserChoices(), [key]: print }))
   },
   revoke(key) {
-    const all = this.all()
+    if (device && deviceKey(key)) return changeDeviceChoice(key, null)
+    const all = browserChoices()
     delete all[key]
     localStorage.setItem(TRUST_KEY, JSON.stringify(all))
   },
@@ -1159,7 +1257,10 @@ export function listenForFrameHeights(blocked = null) {
       return
     }
     // Loaded: the frames told of changes (compat.js broadcast*) are the ones that can hear.
-    frame.dataset.loaded = ''
+    if (!('loaded' in frame.dataset)) {
+      frame.dataset.loaded = ''
+      frameLoaded(frame)
+    }
     if (typeof event.data.text === 'string') return textAsked.get(id)?.(event.data.text)
     if (typeof event.data.blocked === 'string') return onBlocked?.({ card: frame.dataset.card, blocked: event.data.blocked, directive: String(event.data.directive ?? '') })
     const height = Math.min(Math.max(Number(event.data.height) || 0, 20), FRAME_MAX)

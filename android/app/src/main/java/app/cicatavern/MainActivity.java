@@ -82,6 +82,8 @@ public class MainActivity extends Activity {
     private String ttsNote = "";
     /** The page asked a reading to stop (stopSpeak): the block end that follows is an error, not a next-block trigger. */
     private final java.util.concurrent.atomic.AtomicBoolean STOPPING = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private ContentSignals contentSignals;
+    private ReadingStore reading;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -92,6 +94,7 @@ public class MainActivity extends Activity {
 
         update = ApkUpdate.attach(this, state -> main.post(() ->
             web.evaluateJavascript("window.dispatchEvent(new CustomEvent('cicatavern-apk', { detail: " + state + " }))", null)));
+        reading = new ReadingStore(getApplicationContext());
         newWebView();
         recordCrashes();
         tts = new TextToSpeech(this, status -> {
@@ -111,6 +114,7 @@ public class MainActivity extends Activity {
             ttsOk = false;
             ttsNote = "系统没有语音包：设置 → 文字转语音 里下载一个";
         });
+        contentSignals = ContentSignals.forPackage(getApplicationContext());
 
         // Show what went wrong last time instead of crashing again.
         String javaCrash = takeCrashFile();
@@ -323,6 +327,11 @@ public class MainActivity extends Activity {
         web.loadUrl(base());
     }
 
+    private String recoveryButton() {
+        return contentSignals == null ? "" : "<p><button onclick='AgentTavernAndroid.contentRecovery(\""
+            + bridgeKey + "\")'>下次使用原版启动</button></p>";
+    }
+
     /**
      * A plain page for starting and for errors; errors carry the device details
      * and a retry button. Node runs once per process, so once it has started,
@@ -341,20 +350,21 @@ public class MainActivity extends Activity {
             + "<h3>" + TextUtils.htmlEncode(title) + "</h3>"
             + (failed ? retry
                 + "<button onclick='AgentTavernAndroid.copy(\"" + bridgeKey + "\", document.querySelector(\"pre\").innerText)'>复制报错</button></p>" : "")
+            + (failed ? recoveryButton() : "")
             + "<pre>" + TextUtils.htmlEncode(body) + "</pre>";
         web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
     }
 
-    /** Back closes the top dialog or drawer; with none open, the app goes to the background (it keeps running). */
+    /** Back goes a level up in the top window or closes it, or a drawer; with none open, the app goes to the background (it keeps running). */
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        // The app's own dialogs sit above all; then a card script's window over the app (web/app.js agentTavernBack),
-        // whose own menus close before it does.
+        // The app's own dialogs sit above all; then a card script's window over the app, whose own menus close before it
+        // does (web/app.js agentTavernBack). A dialog while the page has not got that far: closed.
         String script = "(() => {"
+            + "if (typeof window.agentTavernBack === 'function' && window.agentTavernBack()) return 'closed';"
             + "const d = [...document.querySelectorAll('dialog[open]')].pop();"
             + "if (d) { d.close(); return 'closed' }"
-            + "if (typeof window.agentTavernBack === 'function' && window.agentTavernBack()) return 'closed';"
             + "if (document.querySelector('.stage.vn-full')) { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); return 'closed' }"
             + "const app = document.querySelector('.app');"
             + "if (app && (app.classList.contains('show-left') || app.classList.contains('show-right'))) { app.classList.remove('show-left', 'show-right'); return 'closed' }"
@@ -367,6 +377,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (contentSignals != null) contentSignals.resume();
         if (update == null) return;
         update.foreground(true);
         update.resume();
@@ -375,11 +386,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         if (update != null) update.foreground(false);
+        if (contentSignals != null) contentSignals.pause();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
+        if (contentSignals != null) contentSignals.close();
         if (update != null) update.detach(this);
         if (tts != null) tts.shutdown();
         if (isFinishing()) stopService(new Intent(this, NodeService.class));
@@ -424,7 +437,7 @@ public class MainActivity extends Activity {
             + "button{font:inherit;padding:8px 18px;border-radius:8px;border:1px solid #888;background:transparent;color:inherit}</style>"
             + "<h3>" + TextUtils.htmlEncode(why) + "</h3>"
             + "<p>后台服务还在运行，对话和正在写的回复都在。可能是某张卡片的界面占满了内存。</p>"
-            + "<p><button onclick='AgentTavernAndroid.reopen(\"" + bridgeKey + "\")'>重新打开</button></p>";
+            + "<p><button onclick='AgentTavernAndroid.reopen(\"" + bridgeKey + "\")'>重新打开</button></p>" + recoveryButton();
         web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
     }
 
@@ -554,6 +567,24 @@ public class MainActivity extends Activity {
     private final class Bridge {
         private boolean allowed(String key) {
             return bridgeKey.equals(key);
+        }
+
+        @JavascriptInterface
+        public void contentRecovery(String key) {
+            if (!allowed(key)) return;
+            main.post(() -> {
+                if (contentSignals == null || isFinishing() || isDestroyed()) return;
+                new android.app.AlertDialog.Builder(MainActivity.this)
+                    .setTitle("下次使用原版启动？")
+                    .setMessage("跳过小修复并暂停自动接收。对话和角色卡都会保留。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("使用原版", (dialog, which) -> {
+                        String notice = contentSignals.requestRecovery()
+                            ? "已保存。请在后台服务完全退出后重新打开应用。"
+                            : "无法保存恢复设置，请检查可用空间。";
+                        android.widget.Toast.makeText(MainActivity.this, notice, android.widget.Toast.LENGTH_LONG).show();
+                    }).show();
+            });
         }
 
         @JavascriptInterface
@@ -727,6 +758,27 @@ public class MainActivity extends Activity {
             if (!allowed(key) || color == null || !color.matches("#[0-9a-fA-F]{6}")) return;
             int painted = Color.parseColor(color);
             main.post(() -> paintBars(painted));
+        }
+
+        /** The place in the story and the drafts, kept on this phone (ReadingStore). */
+        @JavascriptInterface
+        public String readingRead(String key, String name) {
+            return allowed(key) ? reading.read(name) : "";
+        }
+
+        @JavascriptInterface
+        public boolean readingWrite(String key, String name, String text) {
+            return allowed(key) && reading.write(name, text);
+        }
+
+        @JavascriptInterface
+        public int readingDrafts(String key) {
+            return allowed(key) ? reading.draftCount() : 0;
+        }
+
+        @JavascriptInterface
+        public boolean readingForget(String key) {
+            return allowed(key) && reading.forgetDrafts();
         }
 
         @JavascriptInterface

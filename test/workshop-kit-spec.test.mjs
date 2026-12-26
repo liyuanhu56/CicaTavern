@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import { readFile, readdir } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ABILITY_WORDS, cicaTavernApi, EJS_DECORATORS, EJS_INTERNAL, EJS_WORDS, ejsGlobals, schemas, specFiles } from '../scripts/creator-kit-spec.mjs'
+import { ABILITY_WORDS, apiRow, cicaTavernApi, EJS_DECORATORS, EJS_INTERNAL, EJS_WORDS, ejsGlobals, schemas, specFiles } from '../scripts/creator-kit-spec.mjs'
 import { CHECK_CODES, checkItemFile } from '../server/workshop/checks.mjs'
 import { FIELDS } from '../server/workshop/fields.mjs'
 import { ABILITIES } from '../server/workshop/scan.mjs'
@@ -125,15 +125,53 @@ test('each @api has its @api-meta: since, the abilities it needs, a click, what 
     assert.match(one.meta.since ?? '', /^\d+\.\d+\.\d+$/, `${one.name}: since`)
     assert.ok(compareVersions(one.meta.since, '3.2.0') <= 0 || compareVersions(one.meta.since, version) <= 0, `${one.name}: since no later than the next version`)
     for (const code of one.meta.needs ?? []) assert.ok(ABILITIES.includes(code), `${one.name}: needs ${code}`)
-    for (const key of Object.keys(one.meta)) assert.ok(['since', 'needs', 'click', 'errors'].includes(key), `${one.name}: ${key}`)
+    for (const key of Object.keys(one.meta)) assert.ok(['since', 'needs', 'click', 'errors', 'deprecated'].includes(key), `${one.name}: ${key}`)
+    if (one.meta.deprecated !== undefined) {
+      assert.deepEqual(Object.keys(one.meta.deprecated).sort(), ['since', 'use'], `${one.name}: deprecated`)
+      assert.ok(/^\d+\.\d+\.\d+$/.test(one.meta.deprecated.since) && compareVersions(one.meta.deprecated.since, version) <= 0, `${one.name}: deprecated.since`)
+      assert.ok(one.meta.deprecated.use.trim(), `${one.name}: what to use in its place`)
+    }
     assert.ok(!one.signature.includes('&#124;'), `${one.name}: &#124; put back`)
   }
+  assert.match(apiRow({ name: 'x', signature: 'x', who: '卡', about: '旧的', meta: { since: '3.0.0', deprecated: { since: '4.0.0', use: '`y`' } } }).at(-1), /^\*\*已弃用（4\.0\.0 起），改用 `y`。\*\* 旧的$/)
   // A plugin's panel and settings page say what they need, as the frame checks it (shared/th-api.js FRAME_OP_NEEDS).
   for (const one of api.filter(one => /^(panel|settingsPage)\./.test(one.name))) assert.deepEqual(one.meta.needs, [one.name.startsWith('panel') ? FRAME_OP_NEEDS.pluginPanel : FRAME_OP_NEEDS.pluginSettings], one.name)
   const page = (await specFiles())['api/cicatavern.md']
   assert.ok(page.includes('| 名字 | 写法 | 谁能用 | 要声明的能力 | 从哪版起 | 要玩家刚点过 | 失败时 | 做什么 |'))
   for (const space of ['top', 'plugin', 'panel', 'settingsPage']) assert.ok(page.includes(`<a id="${space}"></a>`), space)
   for (const one of api) assert.ok(page.includes(`| \`${one.name}\` | `) && page.includes(` | ${one.meta.since} | `), one.name)
+})
+
+test('isolated overlay: tutorial, schema, scanner, version gate and host API stay in step', async () => {
+  const guide = await readFile(path.join(ROOT, 'creator-kit/tutorial/05-插件.md'), 'utf8')
+  const source = guide.split('<a id="overlay"></a>')[1].split('```json')[1].split('```')[0]
+  const sample = JSON.parse(source)
+  const schema = schemas().plugin
+  assert.deepEqual(validate(schema, sample), [])
+  assert.ok(validate(schema, { ...sample, pages: { overlay: {} } }).some(error => error.includes('overlay.html')))
+  const check = plugin => checkItemFile({ type: 'plugin', name: 'plugin.json', data: Buffer.from(JSON.stringify(plugin)) })
+  const report = await check(sample)
+  assert.deepEqual(report.findings.filter(f => f.level === 'error' || f.code === 'plugin-requires'), [])
+  assert.equal(report.scripts.page, 1)
+  assert.equal(report.scripts.server, 0)
+  assert.deepEqual(report.scripts.uses, ['overlay', 'navigationRead', 'navigationSwitch'])
+  assert.equal(report.requires.app, '3.2.1')
+  const old = await check({ ...sample, requires: { app: '3.2.0' } })
+  assert.ok(old.findings.some(f => f.code === 'plugin-requires' && f.level === 'warn'))
+  const page = (await specFiles())['api/cicatavern.md']
+  const methods = {
+    overlay: ['overlay.close', 'overlay.minimize', 'overlay.onOpen', 'overlay.onClose', 'overlay.preferences.get', 'overlay.preferences.set', 'ui.theme', 'ui.onThemeChange'],
+    navigationRead: ['navigation.cards', 'navigation.chats', 'navigation.recent', 'navigation.avatar', 'navigation.current', 'navigation.onChange'],
+    navigationSwitch: ['navigation.openChat', 'navigation.openCard'],
+    appUi: ['ui.toast', 'ui.dialog', 'ui.open'],
+    libraryEdit: ['library.updateCard', 'library.renameChat'],
+  }
+  for (const [code, names] of Object.entries(methods)) for (const name of names) {
+    const method = 'CicaTavern.' + name
+    assert.ok(page.split('\n').some(line => line.startsWith('| `' + method + '(') && line.includes('| `' + code + '` |')), method)
+    const file = { ...sample, pages: { overlay: { html: '<script>' + method + '()</script>' } } }
+    assert.deepEqual((await check(file)).scripts.uses, code === 'overlay' ? ['overlay'] : ['overlay', code], method)
+  }
 })
 
 test('the events table says of each event whether it fires, when, with what, and where', async () => {
@@ -148,9 +186,13 @@ test('the events table says of each event whether it fires, when, with what, and
   for (const name of Object.keys(NOT_FIRED)) assert.ok(names.includes(name) && !EVENT_FIRES[name], name)
   // What fires, page or server, is in the table as firing; what the app never fires is said so.
   const row = name => page.split('\n').find(line => line.includes(`| \`${name}\` |`))
+  assert.match(row('generation_ended'), /失败.*停止.*\| 发 \| 发 \|$/)
+  assert.match(row('generation_stopped'), /\| 是 \|.*generation_ended.*`\(\)`.*\| 发 \|  \|$/)
+  assert.doesNotMatch(row('message_received'), /同 generation_ended/)
   assert.match(row('message_received'), /\| 是 \|.*\| 发 \| 发 \|$/)
   assert.match(row('character_message_rendered'), /\| 是 \|.*\| 发 \|  \|$/)
-  assert.match(row('chat_completion_prompt_ready'), /\| 否 \| 不会触发：.*transport/)
+  assert.match(row('chat_completion_settings_ready'), /\| 是 \|.*tool_choice.*\| 发 \|  \|$/)
+  assert.match(row('text_completion_settings_ready'), /\| 否 \| 不会触发：.*transport/)
   assert.match(row('app_ready'), /\| 否 \|/)
   // The events the page and the server send are all in the table (web/app.js broadcastEvent, compat.js eventEmit,
   // server/card-scripts.mjs and http.mjs).

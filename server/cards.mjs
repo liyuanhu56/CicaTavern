@@ -1,5 +1,6 @@
 // SillyTavern character card import: PNG (tEXt/iTXt "ccv3" or "chara") and
 // raw JSON (V1 flat, V2/V3 `{ spec, data }`).
+import { assetPack } from './asset-manifest.mjs'
 import { createHash } from 'node:crypto'
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import { inflateSync } from 'node:zlib'
@@ -15,7 +16,7 @@ import { msg } from './i18n.mjs'
 import { cleanPlots } from '../web/shared/plot.js'
 import { usesMvu } from './mvu.mjs'
 import { cleanHelperList, helperSummary } from './helper-scripts.mjs'
-import { runsOnPage } from '../web/shared/th-api.js'
+import { mayRunOnPage } from '../web/shared/th-api.js'
 import { helperScriptsOf, schemaScript } from './schema.mjs'
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -118,6 +119,9 @@ function pictureChunks(png) {
   return kept
 }
 
+/** A PNG less the card in it; one with none, or no PNG, as it is. */
+export const withoutCard = png => (rawOfPicture(png) ? Buffer.concat([png.subarray(0, 8), ...pictureChunks(png), pngChunk('IEND', Buffer.alloc(0))]) : png)
+
 /** A PNG less all its text chunks (the card's and others'), for showing; anything else as it is. */
 export function pictureOnly(buffer) {
   if (buffer.length < 8 || !buffer.subarray(0, 8).equals(PNG_SIGNATURE)) return buffer
@@ -167,10 +171,10 @@ export function importOwnCard(json) {
   if (json?.format !== CARD_FORMAT) return null
   const card = json.card
   if (!card || typeof card !== 'object' || typeof card.name !== 'string' || !card.name.trim()) throw httpError(400, msg`角色卡文件不完整`)
-  const { media, game, sim, coverArt: _picked, ...rest } = card
+  const { media, game, sim, coverArt: _picked, fileName: _asked, ...rest } = card
   const avatar = typeof json.avatar === 'string' && json.avatar ? Buffer.from(json.avatar, 'base64') : null
   const coverArt = typeof json.coverArt === 'string' && json.coverArt ? Buffer.from(json.coverArt, 'base64') : null
-  return { card: { ...rest, ...ownCardFields(card), id: newId(), worldbookIds: [], hasAvatar: Boolean(avatar), ...(coverArt ? { coverArt: Date.now() } : {}), importedAt: new Date().toISOString() }, avatar, coverArt, game, sim }
+  return { card: { ...rest, ...assetPack(card.assetPack), ...ownCardFields(card), id: newId(), worldbookIds: [], hasAvatar: Boolean(avatar), ...(coverArt ? { coverArt: Date.now() } : {}), importedAt: new Date().toISOString() }, avatar, coverArt, game, sim }
 }
 
 const strings = value => (Array.isArray(value) ? value.filter(item => typeof item === 'string') : [])
@@ -282,6 +286,11 @@ export function normalizeCard(raw) {
   return {
     id: newId(),
     name: str(data.name).trim(),
+    ...(extensions.cicatavern?.asset_manifest_url && extensions.cicatavern.asset_bindings?.version === 1
+      ? { assetBindings: extensions.cicatavern.asset_bindings } : {}),
+    ...assetPack(extensions.cicatavern?.asset_manifest_url !== undefined
+      ? { manifestUrl: extensions.cicatavern.asset_manifest_url, files: extensions.cicatavern.asset_pack }
+      : extensions.cicatavern?.asset_pack),
     description: str(data.description),
     personality: str(data.personality),
     scenario: str(data.scenario),
@@ -453,7 +462,10 @@ export function sillyTavernCard(card, base = null) {
     extensions.regex_scripts = withoutMarks(card.regexScripts.map((script, i) => ({ ...plain(before.find(s => s?.id && String(s.id) === script.id) ?? before[i]), ...script })))
   }
   extensions.depth_prompt = { depth: 4, role: 'system', ...plain(extensions.depth_prompt), prompt: card.depthPrompt ?? '' }
-  const own = { ...plain(extensions.cicatavern), ...(card.statusBar ? { status_bar: card.statusBar } : {}), ...(card.cover ? { cover: card.cover } : {}), ...(card.userName ? { user_name: card.userName } : {}), ...(card.readOnly?.length ? { read_only: card.readOnly } : {}), ...(card.game ? { game: card.game } : {}), ...(card.sim ? { sim: card.sim } : {}), ...(card.plots?.length ? { plots: card.plots.map(({ source: _source, ...plot }) => plot) } : {}), ...(card.plots?.length && card.defaultPlot ? { default_plot: card.defaultPlot } : {}) }
+  const own = { ...plain(extensions.cicatavern), ...(card.assetPack?.manifestUrl ? { asset_manifest_url: card.assetPack.manifestUrl } : card.assetPack ? { asset_pack: card.assetPack } : {}), ...(card.statusBar ? { status_bar: card.statusBar } : {}), ...(card.cover ? { cover: card.cover } : {}), ...(card.userName ? { user_name: card.userName } : {}), ...(card.readOnly?.length ? { read_only: card.readOnly } : {}), ...(card.game ? { game: card.game } : {}), ...(card.sim ? { sim: card.sim } : {}), ...(card.plots?.length ? { plots: card.plots.map(({ source: _source, ...plot }) => plot) } : {}), ...(card.plots?.length && card.defaultPlot ? { default_plot: card.defaultPlot } : {}) }
+  if (card.assetBindings) own.asset_bindings = card.assetBindings
+  if (card.assetPack?.manifestUrl) delete own.asset_pack
+  else if (card.assetPack) delete own.asset_manifest_url
   if (Object.keys(own).length) extensions.cicatavern = own
   const data = {
     ...from,
@@ -506,6 +518,19 @@ export function keptScriptSwitch(old) {
   return kept
 }
 
+/**
+ * `card`, read from a file, as the next version of `old`: its id, and what the player set on it (pictures, voices,
+ * mounted lorebooks, group, switches) stay. `avatar`, `coverArt`: whether the file brings pictures of its own.
+ */
+export function asNextVersion(card, old, { avatar = false, coverArt = false } = {}) {
+  // fileName: the name a script brought it in by (library-writes.mjs importRawCharacter), where it is another than its own.
+  Object.assign(card, { id: old.id, ...(old.fileName ? { fileName: old.fileName } : {}), media: old.media, worldbookIds: old.worldbookIds ?? [], hasAvatar: avatar || old.hasAvatar, group: old.group ?? '', archived: old.archived === true, pinned: old.pinned === true, favorite: old.favorite === true, ...keptScriptSwitch(old) })
+  // 开场页的图 stays, unless the file brings one of its own.
+  if (!coverArt && old.coverArt) card.coverArt = old.coverArt
+  else if (!coverArt) delete card.coverArt
+  return card
+}
+
 export function cardSummary(card) {
   return {
     id: card.id,
@@ -516,6 +541,8 @@ export function cardSummary(card) {
     // 开场页的图 picked for the card: when (a number for the picture's address to change with it), else 0.
     coverArt: Number(card.coverArt) || 0,
     greetings: greetingsOf(card).length,
+    ...(card.assetPack ? { hasAssetPack: true } : {}),
+    ...(Array.isArray(card.assetBindings?.cgs) && card.assetBindings.cgs.some(g => Array.isArray(g?.pictures) && g.pictures.some(p => /\.mp4$/i.test(p))) ? { assetVideo: true } : {}),
     bookEntries: card.book?.entries.length ?? 0,
     // Of those, the ones in use, and the always-on ones among them (the rest wait for their keywords).
     bookEnabled: card.book?.entries.filter(e => e.enabled !== false).length ?? 0,
@@ -526,7 +553,7 @@ export function cardSummary(card) {
     regexScripts: Array.isArray(card.regexScripts) ? card.regexScripts.length : Number(card.regexScripts) || 0,
     helperScripts: card.helperScripts ?? 0,
     // Scripts the page runs while the card's chat is open, and 脚本按钮 above the input box (web/card-scripts.js).
-    pageScripts: Boolean(card.helperList?.some(item => item.on && (runsOnPage(item) || (item.kind === 'hooks' && item.buttons?.length)))),
+    pageScripts: Boolean(card.helperList?.some(item => item.on && mayRunOnPage(item))),
     hasSchema: Boolean(card.mvuSchema),
     // Replies end with an <UpdateVariable> block (the page offers 补写变量 when one does not).
     mvu: usesMvu(card, card.book ? [card.book] : []),
@@ -543,6 +570,8 @@ export function cardSummary(card) {
     favorite: card.favorite === true,
     // 衣柜 (wear.mjs): somebody in the cast has more than the usual outfit.
     wardrobe: Boolean(card.media?.roster?.some(entry => entry?.wardrobe?.length || entry?.wearPath)),
+    // 换装间 (plans/85) opens for any card with a cast, a wardrobe or none yet.
+    cast: Boolean(card.media?.roster?.length),
     // 读小说 (novel-vn.mjs): a book's card, read in its own chat rather than played.
     ...(card.novel ? { novel: true } : {}),
   }

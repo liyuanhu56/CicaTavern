@@ -12,6 +12,8 @@ import { fileKind, kindNames, notHere } from '/shared/file-kind.js'
 import { ABILITIES, abilityWords, wordsOf } from '/shared/abilities.js'
 import { authorName, avatarEl, initCommunity, when } from '/workshop-community.js'
 import { initProposals } from '/workshop-proposals.js'
+import { initDownloads } from '/workshop-downloads.js'
+import { BINNED, initUninstall } from '/workshop-uninstall.js'
 import { badgeWords, initBadges, isBadge } from '/workshop-badges.js'
 
 const MB = 1024 * 1024
@@ -206,7 +208,8 @@ const markedMalicious = item => item.revoked?.reason === 'malicious' || Boolean(
  * its 正则集, preset or plugin key, and any copy of its scripts (the trust of the file it came in). `trust`: render.js
  * regexTrust. → how many were taken back.
  */
-export function untrustMarked(items, trust) {
+export function untrustMarked(items, trust, settled = null) {
+  const pending = []
   let taken = 0
   const kept = trust.all()
   for (const item of items ?? []) {
@@ -214,11 +217,13 @@ export function untrustMarked(items, trust) {
     const keys = { regex: `set:${item.localId}`, preset: `preset:${item.localId}`, plugin: `plugin:${item.localId}` }
     for (const [key, print] of Object.entries(kept)) {
       if (key !== keys[item.type] && !(item.filePrint && print === item.filePrint)) continue
-      trust.revoke(key)
+      const saving = trust.revoke(key)
+      if (saving) pending.push(saving)
       delete kept[key]
       taken++
     }
   }
+  if (settled && pending.length) Promise.all(pending).then(settled)
   return taken
 }
 
@@ -230,10 +235,11 @@ const FIELD_NAMES = () => ({ description: t`描述`, personality: t`性格`, sce
 const RATING_NAMES = () => ({ all: t`全年龄`, 15: t`15+`, 18: t`18+` })
 /** The features an item may need (plans/19 第十一节), as the player reads them. */
 const FEATURE_NAMES = () => ({
+  pluginOverlayV1: t`插件悬浮窗`,
   mvu: t`变量系统`, scripts: t`卡脚本`, frames: t`消息里的网页界面`, template: t`条目里的模板代码`, statusBar: t`状态栏`,
   cover: t`开场页`, game: t`游戏规则`, vn: t`视觉小说素材`, music: t`背景音乐`, draw: t`画图`,
 })
-/** What a new version can do that the last could not ({ uses, hosts }, plugins.mjs moreOf), a line each. */
+/** What a new version can do that the last could not ({ uses, hosts }, shared/abilities.js addedBy), a line each. */
 export const moreLines = ({ uses, hosts }) => [
   ...uses.filter(code => code !== 'net' || !hosts.length).map(code => USES()[code]?.[0] ?? code),
   ...(hosts.length ? [uses.includes('net') ? t`连接网络：${hosts.join(t`、`)}` : t`连接 ${hosts.join(t`、`)}`] : []),
@@ -294,7 +300,7 @@ export function sortWorkshopItems(list, sort, lastComments = null) {
 /** The filters of 浏览 as they start (and as 重置 and 清除筛选 put them back). */
 const noFilters = () => ({ tag: '', rating: '', language: '', scripts: '', feature: '', installable: false, reviewed: false, source: '' })
 
-export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, onListed = () => {}, onDot = () => {}, saveFile = () => {}, publish = null, onReplaced = () => {}, localLists = async () => ({}), trust = null }) {
+export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, onListed = () => {}, onDot = () => {}, saveFile = () => {}, publish = null, onReplaced = () => {}, localLists = async () => ({}), trust = null, onDownloads = () => {}, onAssetTask = () => {}, openBin = () => {}, sayDeleted = () => {} }) {
   const dialog = document.getElementById('workshop-dialog')
   const state = {
     status: null,
@@ -323,6 +329,8 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     justUpdated: new Set(),
     // 已安装's strip: 'all', 'update' (有更新) or a kind.
     installedFilter: 'all',
+    // 多选 in 已安装: the ids ticked, null while it is off.
+    picking: null,
     // What is new, by where it is (setDot): the marks on the tabs and the 小喇叭, and the workshop button's dot.
     dots: { updates: 0, follow: 0, notices: 0, creator: 0 },
     // Unlocks shown as new in this window (seen by now): still cards on 等级与成就 until it is opened again.
@@ -416,7 +424,8 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
   }
   async function loadNow({ force = false } = {}) {
     state.busy = true
-    render()
+    if (shownFacts() !== drawnAs) render()
+    else refreshLabel()
     try {
       const catalog = await api(force ? '/api/workshop/refresh' : '/api/workshop/catalog', force ? { method: 'POST' } : {})
       state.status = catalog
@@ -426,11 +435,22 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
       community.forget()
       state.moderator = await community.isModerator()
       await readLogin()
+    } catch (error) {
+      drawnAs = ''
+      throw error
     } finally {
       state.busy = false
-      render()
+      if (force || shownFacts() !== drawnAs) render()
+      else refreshLabel()
     }
     await showWarnings()
+  }
+  // What the page was last drawn from (render): read again and the same, it is left as it is.
+  let drawnAs = ''
+  const shownFacts = () => {
+    // The catalog's answer is the status and the items (kept apart, state.items); the plain one has the kit's links (state.creatorKit).
+    const { items, creatorKit, ...status } = state.status ?? {}
+    return JSON.stringify([status, state.creatorKit, state.items, state.sealed, state.installed, state.moderator, state.loggedIn, state.tab, state.view, state.quickKind, state.installedFilter])
   }
 
   // ─── the list ─────────────────────────────────────────────────────────
@@ -579,7 +599,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     return el('button', { type: 'button', class: `ws-tile${item.installable ? '' : ' blocked'}`, onclick: () => go({ kind: 'detail', id: item.id }) }, [
       thumbBox(item),
       el('div', { class: 'ws-tile-body' }, [
-        el('div', { class: 'ws-tile-name' }, [el('strong', { text: item.name }), installed ? el('span', { class: 'ws-chip', text: installed.status === 'update' ? t`可更新` : t`已安装` }) : null]),
+        el('div', { class: 'ws-tile-name' }, [el('strong', { text: item.name }), downloads.activeOf(item.id) ? downloads.taskChip(downloads.activeOf(item.id)) : installed ? el('span', { class: 'ws-chip', text: installed.status === 'update' ? t`可更新` : t`已安装` }) : null]),
         el('div', { class: 'ws-tile-meta', text: [item.type === 'card' ? null : item.type === 'mod' ? t`给「${forNameOf(item)}」` : item.type === 'theme' ? t`主题：${themeParts(item)}` : TYPE_NAMES()[item.type], item.author.name, item.tokens.total ? t`约 ${num(item.tokens.total)} token` : null, ...countWords(item.counts && { ...item.counts, likes: likesShown(item) })].filter(Boolean).join(' · ') }),
         el('p', { class: 'ws-tile-summary', text: item.summary }),
         item.tags.length ? el('div', { class: 'ws-tags', text: item.tags.map(tag => `#${tag}`).join(' ') }) : null,
@@ -787,7 +807,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     return el('button', { type: 'button', class: 'ws-mini', onclick: () => browseDetail(item.id) }, [
       thumbBox(item, 'ws-thumb mini'),
       el('span', { class: 'ws-mini-body' }, [
-        el('span', { class: 'ws-mini-name' }, [el('strong', { text: item.name }), installed ? el('span', { class: 'ws-chip', text: installed.status === 'update' ? t`可更新` : t`已安装` }) : null]),
+        el('span', { class: 'ws-mini-name' }, [el('strong', { text: item.name }), downloads.activeOf(item.id) ? downloads.taskChip(downloads.activeOf(item.id)) : installed ? el('span', { class: 'ws-chip', text: installed.status === 'update' ? t`可更新` : t`已安装` }) : null]),
         el('span', { class: 'ws-mini-meta', text: [note || TYPE_NAMES()[item.type], item.author.name].filter(Boolean).join(' · ') }),
         item.summary ? el('span', { class: 'ws-mini-summary', text: item.summary }) : null,
       ]),
@@ -893,6 +913,8 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
   }
 
   function actionButton(item) {
+    const task = downloads.activeOf(item.id)
+    if (task) return downloads.taskButton(task)
     if (item.installed) {
       if (item.installed.status === 'update') return el('button', { type: 'button', class: 'btn primary', text: t`更新`, onclick: event => runUpdate(item.id, { button: event.currentTarget }) })
       return el('button', { type: 'button', class: 'btn', text: t`已安装 · 查看`, onclick: () => { state.tab = 'installed'; go(null) } })
@@ -921,6 +943,19 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
 
   // An item's author: the list says the handle when the author chose no name (format.mjs), shown as @handle then.
   const authorLine = author => authorName(author.name !== author.handle ? author.name : '', author.handle)
+
+  /** Its preview pictures, each a button that shows it large (blurred ones: the first press shows them, as before). */
+  function previewButtons(item) {
+    const sources = item.previews.map(path => picture({ source: item.source, path }))
+    return sources.map((src, i) => el('button', {
+      type: 'button', class: 'ws-preview-open', 'aria-label': t`看第 ${i + 1} 张预览图的大图`,
+      onclick: guard(async () => {
+        if (blurred(item)) return
+        const { openPictures } = await import('/workshop-pictures.js')
+        openPictures({ el, sources, at: i, title: item.name })
+      }),
+    }, [el('img', { src, alt: '', loading: 'lazy', onerror: event => event.target.closest('button')?.remove() })]))
+  }
 
   async function detailView(id) {
     const item = await api(`/api/workshop/items/${encodeURIComponent(id)}`)
@@ -953,7 +988,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
         ]),
       ]),
       item.revoked ? el('p', { class: 'ws-note bad', text: t`已从工坊下架：${REVOKE_NAMES()[item.revoked.reason]}。${item.revoked.note}` }) : null,
-      item.previews.length ? el('div', { class: `ws-previews${blurred(item) ? ' blur' : ''}`, ...(blurred(item) ? { title: t`点一下显示`, onclick: reveal(item) } : {}) }, item.previews.map(p => el('img', { src: picture({ source: item.source, path: p }), alt: '', loading: 'lazy' }))) : null,
+      item.previews.length ? el('div', { class: `ws-previews${blurred(item) ? ' blur' : ''}`, ...(blurred(item) ? { title: t`点一下显示`, onclick: reveal(item) } : {}) }, previewButtons(item)) : null,
       item.description ? el('section', { class: 'ws-block' }, [el('h3', { text: t`介绍` }), el('p', { class: 'ws-text', text: item.description })]) : null,
       item.type === 'mod' ? modBlock(item) : null,
       item.type === 'palette' ? paletteBlock(item) : null,
@@ -1027,6 +1062,44 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     const blocked = p.blocks.length > 0
     // 正则集 and 世界书 work only on a card: which ones, chosen here (none is fine).
     const attaching = ATTACH_KINDS.includes(item.type) ? cardChecklist((await attachState()).cards) : null
+    const here = () => dialog.open && state.view?.kind === 'preview' && state.view.id === id
+    // Kept for 重试 in the 下载列表, with what was ticked here.
+    const run = guard(async (button = el('button')) => {
+      button.disabled = true
+      button.textContent = t`正在下载和核对…`
+      try {
+        const done = await withDownload(button, id, ticket => answered(answers => api(`/api/workshop/items/${encodeURIComponent(id)}/install`, { method: 'POST', body: { ...answers, ticket } }), item.name, { modsOnly: true }))
+        if (!done) {
+          button.disabled = false
+          button.textContent = t`安装`
+          return
+        }
+        // The card's 世界书 and 正则集 ticked above: put on the card just installed, beside the cards they are on.
+        const card = done.installed.find(one => one.id === id && one.type === 'card') ?? null
+        const depsFailed = card ? await attachDeps(card.localId, p.attach ?? [], onCard, done.installed) : false
+        if (depsFailed) toast(t`装好了，但它要用的世界书或正则集没能挂到「${item.name}」上：在「已安装」里再挂。`, 10000)
+        // Put on the cards ticked above; installed is installed even if that fails (said, and offered again).
+        const mine = done.installed.find(one => one.id === id && ATTACH_KINDS.includes(one.type)) ?? null
+        const picked = mine ? attaching?.picked() ?? [] : []
+        // An update in place keeps the cards it was already on.
+        const before = mine ? (await attachState()).on.get(`${mine.type}|${mine.localId}`) ?? [] : []
+        const ids = [...new Set([...before, ...picked])]
+        const failed = picked.length ? await api(attachUrl(mine.type, mine.localId), { method: 'PUT', body: { ids } }).then(() => false, () => true) : false
+        await afterChange(done.installed.map(one => one.type))
+        if (mine && (failed || !ids.length)) toast(failed ? t`已安装「${item.name}」，但没能挂到卡上。` : t`已安装「${item.name}」。还没挂到卡上：挂上的卡才会用它。`, 10000, { action: { text: t`挂到卡上…`, run: guard(() => attachDialog(mine.type, mine.localId, item.name)) } })
+        else toast(done.replaced === 'local' ? t`已安装「${item.name}」，替换了本地测试版` : picked.length ? t`已安装「${item.name}」，挂到了 ${ids.length} 张卡上` : t`已安装「${item.name}」`, 8000, { action: { text: t`撤销这次安装`, run: guard(undo) } })
+        // Only while still on this page: the player may have gone to look at something else meanwhile.
+        if (here()) go({ kind: 'detail', id })
+      } catch (error) {
+        button.disabled = false
+        button.textContent = t`安装`
+        if (!button.isConnected) throw error
+        // 把这次错误发给作者: next to the button, once.
+        if (!button.parentElement.querySelector('.ws-report')) button.after(Object.assign(community.reportButton(error.message, { action: 'install', id }), { className: 'btn small ghost ws-report' }))
+        throw error
+      }
+    })
+    installs.set(id, run)
     return el('div', { class: 'ws-preview' }, [
       el('h2', { text: t`安装「${item.name}」` }),
       el('div', { class: 'ws-block' }, [
@@ -1082,42 +1155,11 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
       el('p', { class: 'muted small', text: t`装完后可以「撤销这次安装」一次，把这次加进来的东西全部拿掉。` }),
       el('div', { class: 'row ws-actions' }, [
         el('button', { type: 'button', class: 'btn ghost', text: t`返回`, onclick: () => go({ kind: 'detail', id }) }),
-        el('button', {
+        // Come back to while it is being installed: how far it is, not a second 安装.
+        downloads.activeOf(id) ? downloads.taskButton(downloads.activeOf(id), ' primary') : el('button', {
           type: 'button', class: 'btn primary', disabled: blocked,
           text: t`安装`,
-          onclick: guard(async event => {
-            event.target.disabled = true
-            event.target.textContent = t`正在下载和核对…`
-            try {
-              const done = await withDownload(event.target, id, ticket => answered(answers => api(`/api/workshop/items/${encodeURIComponent(id)}/install`, { method: 'POST', body: { ...answers, ticket } }), item.name, { modsOnly: true }))
-              if (!done) {
-                event.target.disabled = false
-                event.target.textContent = t`安装`
-                return
-              }
-              // The card's 世界书 and 正则集 ticked above: put on the card just installed, beside the cards they are on.
-              const card = done.installed.find(one => one.id === id && one.type === 'card') ?? null
-              const depsFailed = card ? await attachDeps(card.localId, p.attach ?? [], onCard, done.installed) : false
-              if (depsFailed) toast(t`装好了，但它要用的世界书或正则集没能挂到「${item.name}」上：在「已安装」里再挂。`, 10000)
-              // Put on the cards ticked above; installed is installed even if that fails (said, and offered again).
-              const mine = done.installed.find(one => one.id === id && ATTACH_KINDS.includes(one.type)) ?? null
-              const picked = mine ? attaching?.picked() ?? [] : []
-              // An update in place keeps the cards it was already on.
-              const before = mine ? (await attachState()).on.get(`${mine.type}|${mine.localId}`) ?? [] : []
-              const ids = [...new Set([...before, ...picked])]
-              const failed = picked.length ? await api(attachUrl(mine.type, mine.localId), { method: 'PUT', body: { ids } }).then(() => false, () => true) : false
-              await afterChange(done.installed.map(one => one.type))
-              if (mine && (failed || !ids.length)) toast(failed ? t`已安装「${item.name}」，但没能挂到卡上。` : t`已安装「${item.name}」。还没挂到卡上：挂上的卡才会用它。`, 10000, { action: { text: t`挂到卡上…`, run: guard(() => attachDialog(mine.type, mine.localId, item.name)) } })
-              else toast(done.replaced === 'local' ? t`已安装「${item.name}」，替换了本地测试版` : picked.length ? t`已安装「${item.name}」，挂到了 ${ids.length} 张卡上` : t`已安装「${item.name}」`, 8000, { action: { text: t`撤销这次安装`, run: guard(undo) } })
-              go({ kind: 'detail', id })
-            } catch (error) {
-              event.target.disabled = false
-              event.target.textContent = t`安装`
-              // 把这次错误发给作者: next to the button, once.
-              if (!event.target.parentElement.querySelector('.ws-report')) event.target.after(Object.assign(community.reportButton(error.message, { action: 'install', id }), { className: 'btn small ghost ws-report' }))
-              throw error
-            }
-          }),
+          onclick: event => run(event.target),
         }),
       ]),
     ])
@@ -1201,6 +1243,63 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
 
   const statusClass = { latest: 'ok', update: 'accent', revoked: 'bad', modified: 'warn', missing: 'muted', gone: 'muted', local: 'warn' }
 
+  /** 多选: a row is a tick, its name and its line; the whole of it is there to press. */
+  function pickRow({ key, cls, thumb, name, chips, line }) {
+    return el('label', { class: `ws-inst ws-pick-row${cls ? ` ${cls}` : ''}`, 'data-item': key }, [
+      el('input', { type: 'checkbox', checked: state.picking.has(key), onchange: event => {
+        if (event.target.checked) state.picking.add(key)
+        else state.picking.delete(key)
+        drawPickBar()
+      } }),
+      thumb,
+      el('span', { class: 'ws-pick-text' }, [
+        el('span', { class: 'ws-tile-name' }, [el('strong', { text: name }), ...chips]),
+        line ? el('span', { class: `ws-fold-line ${line.tone}`, text: line.text }) : null,
+      ].filter(Boolean)),
+    ].filter(Boolean))
+  }
+  /** Under the list while picking: how many are ticked, 全选 for those shown, and 卸载. */
+  function pickBar() {
+    return el('div', { class: 'ws-pick-bar' }, [
+      el('span', { class: 'ws-pick-count', role: 'status' }),
+      el('button', { type: 'button', class: 'btn small ghost ws-pick-all', onclick: () => {
+        const boxes = [...body.querySelectorAll('.ws-pick-row input')]
+        const all = boxes.every(box => box.checked)
+        for (const box of boxes) {
+          box.checked = !all
+          const { item } = box.closest('[data-item]').dataset
+          if (all) state.picking.delete(item)
+          else state.picking.add(item)
+        }
+        drawPickBar()
+      } }),
+      el('button', { type: 'button', class: 'btn small ghost', text: t`取消`, onclick: () => stopPicking() }),
+      el('button', { type: 'button', class: 'btn small danger ws-pick-go', text: t`卸载…`, onclick: guard(async () => {
+        if (await openUninstall([...state.picking])) stopPicking()
+      }) }),
+    ])
+  }
+  function drawPickBar(bar = body?.querySelector('.ws-pick-bar')) {
+    if (!bar || !state.picking) return
+    const boxes = [...(bar.parentElement?.querySelectorAll('.ws-pick-row input') ?? [])]
+    bar.querySelector('.ws-pick-count').textContent = state.picking.size ? t`选了 ${state.picking.size} 项` : t`点一下选中`
+    bar.querySelector('.ws-pick-all').textContent = boxes.length && boxes.every(box => box.checked) ? t`全不选` : t`全选`
+    bar.querySelector('.ws-pick-go').disabled = !state.picking.size
+  }
+  function stopPicking() {
+    state.picking = null
+    renderBody()
+  }
+  const openUninstall = initUninstall({
+    api, el, guard, showRow: id => showRow(id), typeName: type => TYPE_NAMES()[type],
+    async done({ removed }, items) {
+      for (const id of removed) state.picking?.delete(id)
+      await afterChange([...new Set(items.filter(item => removed.includes(item.id)).map(item => item.type))])
+      const binned = items.some(item => removed.includes(item.id) && BINNED.includes(item.type) && !item.adopted && !item.missing)
+      toast(t`已卸载 ${removed.length} 项`, 6000, binned ? { action: { text: t`打开回收站`, run: openBin } } : {})
+    },
+  })
+
   /** A mod in 已安装, under its card (or on its own in 有更新 and the mod filter: `alone`): 开 / 关, its place, 更新, 卸载. */
   function modRow(mod, index, count, { alone = false } = {}) {
     const send = body => answered(answers => api(`/api/workshop/mods/${encodeURIComponent(mod.id)}`, { method: 'POST', body: { ...body, ...answers } }), mod.cardLabel, { modsOnly: true })
@@ -1225,7 +1324,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
         mod.revoked ? el('p', { class: 'ws-inst-note bad', text: t`已从工坊下架：${REVOKE_NAMES()[mod.revoked.reason]}。${mod.revoked.note}` }) : null,
         hasUpdate(mod) ? changesBlock(mod) : null,
         el('div', { class: 'ws-inst-actions' }, [
-          hasUpdate(mod) ? el('button', { type: 'button', class: 'btn small primary', text: t`更新`, onclick: event => runUpdate(mod.id, { button: event.currentTarget }) }) : null,
+          downloads.activeOf(mod.id) ? downloads.taskButton(downloads.activeOf(mod.id), ' small primary') : hasUpdate(mod) ? el('button', { type: 'button', class: 'btn small primary', text: t`更新`, onclick: event => runUpdate(mod.id, { button: event.currentTarget }) }) : null,
           ignoreButton(mod),
           mod.back && !mod.revoked ? el('button', { type: 'button', class: 'btn small', text: t`退回 ${mod.back}`, onclick: event => runUpdate(mod.id, { back: true, button: event.currentTarget }) }) : null,
           !alone && count > 1 ? el('button', { type: 'button', class: 'btn small ghost', text: '↑', title: t`往前挪（后面的 mod 改同一处时以后面的为准）`, 'aria-label': t`往前挪`, disabled: index === 0, onclick: () => change({ move: -1 }) }) : null,
@@ -1247,6 +1346,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
    * and folds it in place; nothing else is drawn again, so the focus stays where it is.
    */
   function foldRow({ key, tag = 'div', cls = '', thumb = null, name, chips = [], line = null, control = null, body = [] }) {
+    if (state.picking) return pickRow({ key, cls, thumb, name, chips, line })
     const open = openRows.has(key)
     const bodyId = `ws-fold-${String(key).replace(/[^\w-]/g, '_')}`
     const row = el(tag, { class: `ws-inst ws-fold${open ? ' open' : ''}${cls ? ` ${cls}` : ''}`, 'data-item': key })
@@ -1400,13 +1500,18 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     const updateAllButton = updates.length > 1 || (filter === 'update' && updates.length)
       ? el('button', { type: 'button', class: 'btn small primary ws-update-all', text: t`全部更新（${updates.length}）`, title: t`不用再问的都更新；本地改过的、新版本能做的事变多的留着，一个个点`, onclick: guard(updateAll) })
       : null
+    // Ticked, and gone since (another page's, or taken out here).
+    if (state.picking) for (const id of [...state.picking]) if (!data.items.some(item => item.id === id)) state.picking.delete(id)
+    const pickButton = data.items.length > 1 && !state.picking
+      ? el('button', { type: 'button', class: 'btn small ghost ws-pick-start', text: t`多选`, title: t`勾选几项，一次卸载`, onclick: () => { state.picking = new Set(); renderBody() } })
+      : null
     const strip = data.items.length ? el('div', { class: 'ws-inst-filterbar' }, [
       el('div', { class: 'ws-inst-filters', role: 'group', 'aria-label': t`筛选已安装` }, [
         chip('all', t`全部（${data.items.length}）`),
         updates.length ? chip('update', t`有更新（${updates.length}）`) : null,
         ...(kinds.length > 1 ? kinds.map(([kind, n]) => chip(kind, t`${TYPE_NAMES()[kind]}（${n}）`)) : []),
       ]),
-      updateAllButton,
+      state.picking ? null : updateAllButton,
     ]) : null
 
     /** An item's row, with its card's mods under it unless they are shown on their own. */
@@ -1435,8 +1540,8 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
             controls.get(item.id).closed ? el('p', { class: 'ws-inst-note muted', text: controls.get(item.id).closed }) : null,
             held ? el('div', { class: 'ws-inst-note bad ws-held' }, [
               el('span', { text: t`你仍然信任着它（在设置里重新信任过）。` }),
-              el('button', { type: 'button', class: 'btn small ghost', text: t`收回`, onclick: () => {
-                trust.revoke(controls.get(item.id).held.key)
+              el('button', { type: 'button', class: 'btn small ghost', text: t`收回`, onclick: async () => {
+                await trust.revoke(controls.get(item.id).held.key)
                 dispatchEvent(new Event('agentTavernTrustChanged'))
                 onInstalled([item.type])
                 renderBody()
@@ -1444,7 +1549,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
             ]) : null,
             kit && controls.get(item.id).trust ? trustCard(item, controls.get(item.id).trust, kit.workshopTrustRow) : null,
             el('div', { class: 'ws-inst-actions' }, [
-              hasUpdate(item) ? el('button', { type: 'button', class: 'btn small primary', text: t`更新`, onclick: event => runUpdate(item.id, { button: event.currentTarget }) }) : null,
+              downloads.activeOf(item.id) ? downloads.taskButton(downloads.activeOf(item.id), ' small primary') : hasUpdate(item) ? el('button', { type: 'button', class: 'btn small primary', text: t`更新`, onclick: event => runUpdate(item.id, { button: event.currentTarget }) }) : null,
               ignoreButton(item),
               item.back && !item.revoked ? el('button', { type: 'button', class: 'btn small', text: t`退回 ${item.back}`, onclick: event => runUpdate(item.id, { back: true, button: event.currentTarget }) }) : null,
               attachable(item) ? el('button', { type: 'button', class: `btn small${cardsOn(item).length ? ' ghost' : ' primary'}`, text: cardsOn(item).length ? t`改挂到哪些卡…` : t`挂到卡上…`, onclick: guard(() => attachDialog(item.type, item.localId, item.label || item.name)) }) : null,
@@ -1463,23 +1568,27 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
         : filter === 'mod' ? mods.map(mod => modRow(mod, 0, 1, { alone: true }))
           : top.filter(item => item.type === filter).map(item => itemRow(item, filter === 'card'))
 
-    return el('div', { class: 'ws-list' }, [
+    const listed = el('div', { class: 'ws-list' }, [
       ...sourceNotes(),
-      data.undo ? el('div', { class: 'ws-note row' }, [
+      data.undo && !state.picking ? el('div', { class: 'ws-note row' }, [
         el('span', { text: t`刚才装了 ${data.undo.ids.length} 项。` }),
         el('button', { type: 'button', class: 'btn small', text: t`撤销这次安装`, onclick: guard(undo) }),
       ]) : null,
       // 从文件装 mod (plans/35 第三节 1): onto a card installed from the workshop, to try it before handing it in.
-      top.some(item => item.type === 'card') ? el('div', { class: 'row ws-actions ws-mod-file' }, [
-        el('button', { type: 'button', class: 'btn small ghost', text: t`从文件装 mod…`, title: t`把本机的 .cicamod 装到它写的那张卡上试一试；装上的标「本地 · 未审核」`, onclick: pickModFile }),
-      ]) : null,
+      (top.some(item => item.type === 'card') || pickButton) && !state.picking ? el('div', { class: 'row ws-actions ws-mod-file' }, [
+        top.some(item => item.type === 'card') ? el('button', { type: 'button', class: 'btn small ghost', text: t`从文件装 mod…`, title: t`把本机的 .cicamod 装到它写的那张卡上试一试；装上的标「本地 · 未审核」`, onclick: pickModFile }) : null,
+        pickButton,
+      ].filter(Boolean)) : null,
       strip,
       fresh ? el('p', { class: 'ws-inst-fresh', text: t`都是最新的了` }) : null,
       data.items.length ? el('ul', { class: 'ws-installed ws-folds' }, rows) : emptyState({
         icon: 'box', title: t`还没有装过东西`, text: t`在「浏览」里找到喜欢的作品，点「安装…」，装好的会列在这里。`,
         actions: [el('button', { type: 'button', class: 'btn primary', text: t`去浏览`, onclick: () => { state.tab = 'browse'; state.view = null; render() } })],
       }),
+      state.picking ? pickBar() : null,
     ])
+    drawPickBar(listed.querySelector('.ws-pick-bar'))
+    return listed
   }
 
   // ─── 源 (第九节、十.5) ──────────────────────────────────────────────────
@@ -1663,17 +1772,17 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
   }
 
   async function removeItem(item) {
-    const mods = item.type === 'card' ? (state.installed?.items ?? []).filter(one => one.type === 'mod' && one.for === item.id).length : 0
-    const what = item.type === 'mod'
-      ? t`卸载 mod「${item.name}」？「${item.cardLabel}」会回到没装它的样子。`
-      : item.type === 'plugin' ? t`删除插件「${item.label ?? item.name}」？localStorage 和所有对话的分批数据都会删除，请先在插件管理里导出。`
-      : item.type === 'card' ? [t`删除角色卡「${item.label ?? item.name}」？`, mods ? t`装在它上面的 ${mods} 个 mod 也会一起去掉。` : '', t`删了不能撤销，立绘、背景、CG、配乐和视觉小说存档会一起删掉。\n\n对话文件会留着，但对话列表里看不到了。以后想接着玩，到「设置 → 更多 → 使用空间」里接到另一张卡上。`].filter(Boolean).join('\n\n') : t`删除${TYPE_NAMES()[item.type]}「${item.label ?? item.name}」？`
-    if (item.adopted) {
-      if (!confirm(t`「${item.name}」和你原来就有的一项相同，只去掉工坊的记录，不删它。`)) return
-    } else if (!confirm(what)) return
+    const name = item.label ?? item.name
+    // What goes to the bin is not asked about, as in its own window: said after, with 撤销.
+    const what = item.adopted ? t`「${item.name}」和你原来就有的一项相同，只去掉工坊的记录，不删它。`
+      : item.type === 'mod' ? t`卸载 mod「${item.name}」？「${item.cardLabel}」会回到没装它的样子。`
+      : item.type === 'plugin' ? t`删除插件「${name}」？localStorage 和所有对话的分批数据都会删除，请先在插件管理里导出。`
+      : BINNED.includes(item.type) ? '' : t`删除${TYPE_NAMES()[item.type]}「${name}」？`
+    if (what && !confirm(what)) return
     const done = await answered(answers => api(`/api/workshop/installed/${encodeURIComponent(item.id)}`, { method: 'DELETE', body: answers }), item.cardLabel ?? item.name, { modsOnly: true })
     if (!done) return
     await afterChange([item.type])
+    if (done.changeId) return sayDeleted({ text: t`已删除「${name}」，在回收站里留 30 天。还原后是你自己的一份，不再收到工坊的更新`, changeId: done.changeId })
     toast(item.type === 'mod' ? t`已卸载「${item.name}」` : t`已删除「${item.name}」`)
   }
 
@@ -1689,6 +1798,8 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
    */
   async function withDownload(button, id, work) {
     const ticket = Array.from(crypto.getRandomValues(new Uint8Array(8)), byte => byte.toString(16).padStart(2, '0')).join('')
+    ownTickets.add(ticket)
+    downloads.started()
     let running = true
     let seen = false
     // 取消, beside the button while it downloads (or waits for the one before it): stops it, and what it wrote goes.
@@ -1696,7 +1807,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     const watch = async () => {
       while (running) {
         await new Promise(resolve => setTimeout(resolve, 700))
-        const one = running && button ? (await api('/api/workshop/downloads').catch(() => null))?.downloads?.find(entry => entry.ticket === ticket) : null
+        const one = running && button ? (await downloads.look(400)).downloads.find(entry => entry.ticket === ticket) : null
         if (!running) break
         // Downloaded: what is left is checking it and putting it in.
         if (!one) {
@@ -1741,6 +1852,8 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     } finally {
       running = false
       cancel?.remove()
+      // How it ended, in the list at once.
+      downloads.look()
     }
   }
 
@@ -1793,6 +1906,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
    * updated and nothing left, a toast.
    */
   async function updateAll() {
+    downloads.started()
     const was = new Map((state.installed?.items ?? []).map(one => [one.id, one.version]))
     const fromUpdates = state.installedFilter === 'update'
     const { updated, skipped } = await api('/api/workshop/update-all', { method: 'POST', body: { except: (state.installed?.items ?? []).filter(one => hasUpdate(one) && !wantsUpdate(one)).map(one => one.id) } })
@@ -1838,6 +1952,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     state.tab = 'installed'
     state.view = null
     state.installedFilter = 'all'
+    state.picking = null
     openRows.add(id)
     markTabs()
     await renderBody()
@@ -1874,7 +1989,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
           ...(more?.uses ?? []).map(code => el('li', { text: USES()[code]?.[0] ?? code })),
           ...(more?.hosts ?? []).map(host => el('li', { text: t`连接 ${host}` })),
         ]),
-        el('p', { class: 'muted small', text: t`同意后更新；你之前允许过的「调用模型」「联网」会改回「用到时先问」。不同意就留在现在的版本。` }),
+        el('p', { class: 'muted small', text: t`更新后，你以前的选择都照旧；新多出来的会花钱或替你发送的事，第一次用到时再问你。` }),
         el('div', { class: 'ws-choice-list' }, [
           el('button', { type: 'button', class: 'btn', text: t`同意，更新`, onclick: () => done(true) }),
           el('button', { type: 'button', class: 'btn primary', text: t`留在现在的版本`, onclick: () => done(false) }),
@@ -2070,10 +2185,44 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     layers: '<path d="m10 3.5 6.5 3.2L10 10 3.5 6.7z"/><path d="m3.5 10 6.5 3.2 6.5-3.2M3.5 13.3 10 16.5l6.5-3.2"/>',
     close: '<path d="m5.5 5.5 9 9M14.5 5.5l-9 9"/>',
     plus: '<path d="M10 4.5v11M4.5 10h11"/>',
+    download: '<path d="M10 3.5v9M6.4 9.2 10 12.8l3.6-3.6M4 16.2h12"/>',
     search: '<circle cx="9" cy="9" r="5"/><path d="m13 13 3.5 3.5"/>',
     megaphone: '<path d="M4 8.2h2.6L13 4.8v10.4L6.6 11.8H4z"/><path d="M6.6 11.8 7.6 15.5h1.8l-.6-3.2"/><path d="M15.5 8.2a2.4 2.4 0 0 1 0 3.6"/>',
   }
   const icon = name => el('span', { class: 'ws-icon', 'aria-hidden': 'true', html: `<svg viewBox="0 0 20 20">${ICONS[name] ?? ''}</svg>` })
+
+  // ─── 下载列表 (web/workshop-downloads.js) ─────────────────────────────
+
+  // An item's 安装 as its page was left (what was ticked on it), for 重试: id → run.
+  const installs = new Map()
+  // The tickets asked from this page: what follows them is done where they were asked (toasts, the lists read again).
+  const ownTickets = new Set()
+  const itemNamed = id => state.items.find(one => one.id === id) ?? state.installed?.items.find(one => one.id === id) ?? null
+  const downloads = initDownloads({
+    api, el, toast, guard, icon, size, dialog,
+    itemOf: itemNamed,
+    picture: item => thumbBox({ ...item, thumb: typeof item.thumb === 'string' ? item.thumb : item.thumb?.path, source: item.thumb?.source ?? item.source }, 'ws-thumb small'),
+    openItem: id => (state.items.some(one => one.id === id) ? browseDetail(id) : (state.tab = 'installed', state.view = null, render())),
+    retry: task => {
+      if (task.kind !== 'install') return runUpdate(task.itemId, { back: task.kind === 'rollback' })
+      const again = installs.get(task.itemId)
+      if (again) return again()
+      state.tab = 'browse'
+      state.view = { kind: 'preview', id: task.itemId }
+      render()
+    },
+    onTurn: ended => {
+      // One this page did not ask for (the app was loaded again since): what it changed is read here.
+      for (const task of ended) if (task.kind === 'assets') onAssetTask(task)
+      const strange = ended.filter(task => task.kind !== 'assets' && task.state === 'done' && !ownTickets.has(task.ticket))
+      if (strange.length) return afterChange(['card', 'preset', 'style', 'worldbook', 'regex', 'plugin', 'mod']).catch(() => {})
+      if (!dialog.open || !state.status?.agreed) return
+      // The install page keeps what is ticked on it; come back to, it shows the button of the one under way: drawn anew.
+      if (state.view?.kind === 'preview') return body?.querySelector('.ws-task-btn') && ended.length ? renderBody() : null
+      if (!state.view ? ['browse', 'installed'].includes(state.tab) : state.view.kind === 'detail') renderBody()
+    },
+    onShare: onDownloads,
+  })
 
   function go(view) {
     state.view = view
@@ -2150,13 +2299,22 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
           state.tab = key
           state.quickKind = ''
           state.view = null
-          // 已安装 says how things are now: changed here, deleted here, a newer version read since.
-          if (key === 'installed') setInstalled(await api('/api/workshop/installed'))
           // A login or logout in 我的发布 since: who I am read again.
           community.forget()
+          // The tab at once, with what is known; what has changed since is read behind it and drawn only then.
+          // 已安装 not read yet (the window is still opening): only its tab, not a list that says there is nothing.
+          if (key === 'installed' && !state.installed) markTabs()
+          else {
+            renderBody()
+            body?.scrollTo?.(0, 0)
+          }
+          const facts = () => JSON.stringify([key === 'installed' ? state.installed : null, state.moderator, state.loggedIn])
+          const had = facts()
+          // 已安装 says how things are now: changed here, deleted here, a newer version read since.
+          if (key === 'installed') setInstalled(await api('/api/workshop/installed'))
           state.moderator = await community.isModerator()
           await readLogin()
-          render()
+          if (facts() !== had) render()
           readNotices()
         }),
       }, [el('span', { class: 'ws-tab-text', text }), TAB_DOTS[key] ? el('span', { class: 'ws-count-dot', 'data-dot': TAB_DOTS[key], ...(TAB_ALSO[key] ? { 'data-also': TAB_ALSO[key] } : {}), 'aria-hidden': 'true', hidden: true }) : null]))),
@@ -2166,6 +2324,8 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
         el('button', { type: 'button', class: 'btn small primary ws-publish-open', title: t`把自己的角色卡、插件或内容包发到工坊`, onclick: openPublish }, [icon('send'), el('span', { text: t`发布` })]),
         el('button', { type: 'button', class: 'btn small ghost ws-sources-open', title: t`官方源、成人内容、第三方源`, 'aria-label': t`源`, onclick: () => go({ kind: 'sources' }) }, [toolIcon('layers'), el('span', { class: 'ws-tool-text', text: t`源` })]),
         el('button', { type: 'button', class: 'btn small ghost ws-refresh', title: t`刷新`, 'aria-label': reading ? t`刷新中…` : t`刷新`, disabled: reading, onclick: guard(() => load({ force: true })) }, [toolIcon('refresh'), el('span', { class: 'ws-tool-text', text: reading ? t`刷新中…` : t`刷新` })]),
+        // 下载: what is being installed and updated, like a browser's (the user, 2026-12-19).
+        downloads.toolbarButton(toolIcon),
         // 通知 (logged in only): a count of the unread on it, opened as a small panel under it (a phone's: from the bottom).
         state.loggedIn ? el('button', { type: 'button', class: 'btn small ghost ws-notices-open', title: t`通知`, 'aria-label': t`通知`, 'aria-haspopup': 'dialog', 'aria-expanded': 'false', onclick: guard(toggleNotices) }, [toolIcon('megaphone'), el('span', { class: 'ws-tool-text', text: t`通知` }), el('span', { class: 'ws-count-dot ws-bell-count', 'data-dot': 'notices', 'aria-hidden': 'true', hidden: true })]) : null,
         el('button', { type: 'button', class: 'btn small ghost ws-close', title: t`关闭`, 'aria-label': t`关闭`, onclick: () => dialog.close() }, [toolIcon('close'), el('span', { class: 'ws-tool-text', text: '×' })]),
@@ -2396,10 +2556,12 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     // The 通知 panel open over the window stays open through it (the window drawn again while it reads what it reads at
     // opening, on a slow phone: the panel the player just opened went with it), put back under the new 小喇叭.
     const kept = [dialog.querySelector('.ws-notices-backdrop'), dialog.querySelector('.ws-notices-pop')]
+    const downloadsBack = downloads.keep()
     const scrolled = kept[1]?.scrollTop ?? 0
     // A row's button with the focus: had again once the list is drawn (renderBody).
     refocus = focusMark() ?? refocus
     dialog.replaceChildren()
+    drawnAs = shownFacts()
     // The first page is a short window of its own size; the workshop itself fills the window.
     dialog.classList.toggle('ws-intro-mode', !state.status?.agreed)
     if (!state.status?.agreed) {
@@ -2420,6 +2582,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
       kept[1].scrollTop = scrolled
       placeNotices(kept[1], bell)
     }
+    downloadsBack()
     renderBody()
   }
 
@@ -2428,8 +2591,10 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     if (!body) return
     markTabs()
     drawBrowseBar()
+    // Another page: 多选 is over.
+    if (state.tab !== 'installed' || state.view) state.picking = null
     const ticket = ++drawn
-    const back = state.view || atJump() ? el('button', { type: 'button', class: 'btn small ghost ws-back', text: t`← 返回`, onclick: () => (atJump() ? jumpBack() : go(state.view.kind === 'preview' ? { kind: 'detail', id: state.view.id } : null)) }) : null
+    const back = state.view || atJump() ? el('button', { type: 'button', class: 'btn small ghost ws-back', 'data-back': '', text: t`← 返回`, onclick: () => (atJump() ? jumpBack() : go(state.view.kind === 'preview' ? { kind: 'detail', id: state.view.id } : null)) }) : null
     let content
     try {
       content = state.view?.kind === 'detail' ? await detailView(state.view.id)
@@ -2446,6 +2611,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
       content = el('div', { class: 'ws-note bad' }, [el('p', { text: error.message }), community.reportButton(error.message, { view: state.view?.kind ?? state.tab, id: state.view?.id ?? null })])
     }
     if (ticket !== drawn) return
+    keepPictures(body, content)
     // A row's button that had the focus (已安装's 展开) has it again in the list drawn anew (read again behind, on a
     // slow phone: the focus went to the page and a key on it did nothing).
     const mark = focusMark() ?? refocus
@@ -2459,6 +2625,23 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     if (mark) {
       const row = body.querySelector(`[data-item="${CSS.escape(mark.key)}"]`)
       ;(mark.toggle ? row?.querySelector('.ws-fold-toggle') : row)?.focus({ preventScroll: true })
+    }
+  }
+
+  /** The page drawn anew keeps the pictures it already shows: made again, each was blank for a moment and all of it blinked. */
+  function keepPictures(from, to) {
+    if (!to?.querySelectorAll) return
+    const had = new Map()
+    for (const image of from.querySelectorAll('img[src]')) {
+      const src = image.getAttribute('src')
+      if (had.has(src)) had.get(src).push(image)
+      else had.set(src, [image])
+    }
+    if (!had.size) return
+    for (const image of to.querySelectorAll('img[src]')) {
+      const kept = had.get(image.getAttribute('src'))
+      const at = kept ? kept.findIndex(one => one.isEqualNode(image)) : -1
+      if (at >= 0) image.replaceWith(kept.splice(at, 1)[0])
     }
   }
 
@@ -2480,6 +2663,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
   async function open({ type = '', tab = '', filter = '', aim = null, notices = false } = {}) {
     state.quickKind = KIND_ORDER.includes(type) ? type : ''
     state.installedFilter = filter || 'all'
+    state.picking = null
     state.allFresh = false
     state.tab = tab || (!state.quickKind && ['installed', 'mine'].includes(state.tab) ? state.tab : 'browse')
     state.view = null
@@ -2491,6 +2675,9 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
       state.justUpdated.clear()
       state.likedNow.clear()
       dialog.showModal()
+      // What was read before at once, not the page the window was closed on, and then only what has changed.
+      drawnAs = ''
+      if (state.status?.agreed && state.installed) render()
     }
     // Authors' pictures and names read again once a window's opening (kept while it is open: 关注 and the pages reuse them).
     community.forgetProfiles()
@@ -2502,12 +2689,13 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     // Logged in (the login kept here, no connection): the toolbar's 小喇叭.
     if (state.status.agreed) await readLogin()
     else state.loggedIn = false
-    render()
+    if (shownFacts() !== drawnAs) render()
     if (!state.status.agreed) return
     readNotices().then(() => (notices && dialog.open ? openNotices() : null)).catch(() => {})
     // A new level or achievement not yet seen: its dot (logged in only; nothing asked otherwise). Here, not at the app's
     // start: the backend is reached only once the window is open (the release check on 7dbcef5).
     community.me().then(who => (who.loggedIn ? Promise.all([readCreator(), proposals.readCount()]) : null)).catch(() => {})
+    downloads.watch()
     await load()
     freshen()
     readLastComments()
@@ -2516,7 +2704,9 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
   /** 最近回复's times, once each time the window opens; not read, that sort is not offered this time. */
   async function readLastComments() {
     const answer = await api('/api/workshop/last-comments').catch(() => null)
+    const had = JSON.stringify(state.lastComments && [...state.lastComments])
     state.lastComments = answer?.items && typeof answer.items === 'object' ? new Map(Object.entries(answer.items)) : false
+    if (JSON.stringify(state.lastComments && [...state.lastComments]) === had) return
     if (dialog.open && state.tab === 'browse' && !state.view) renderBody()
   }
 
@@ -2704,7 +2894,8 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
   function setInstalled(data) {
     state.installed = data
     // Named malicious since: trusted no more, and the chat drawn again with its pages held.
-    if (trust && untrustMarked(data.items, trust)) dispatchEvent(new Event('agentTavernTrustChanged'))
+    const redraw = () => dispatchEvent(new Event('agentTavernTrustChanged'))
+    if (trust && untrustMarked(data.items, trust, redraw)) redraw()
     // What trust goes by may have changed with it (a 下架 read): the page reads the server's marks again.
     dispatchEvent(new Event('agentTavernWorkshopListed'))
     countUpdates()
@@ -2728,6 +2919,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
   // 发布 clicked in the new one included.
   dialog.addEventListener('close', () => {
     if (dialog.open) return
+    downloads.closePanel()
     state.view = null
     // What this window said only while it was open: 刚更新, the like's line.
     state.justUpdated.clear()
@@ -2737,11 +2929,13 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
   dialog.addEventListener('pointerdown', event => {
     const pop = dialog.querySelector('.ws-notices-pop')
     if (pop && !pop.contains(event.target) && !event.target.closest?.('.ws-notices-open')) closeNotices()
+    if (downloads.panel() && !downloads.panel().contains(event.target) && !event.target.closest?.('.ws-downloads-open, .ws-task-btn')) downloads.closePanel()
   })
   dialog.addEventListener('cancel', event => {
-    if (!dialog.querySelector('.ws-notices-pop')) return
+    if (!dialog.querySelector('.ws-notices-pop') && !downloads.panel()) return
     event.preventDefault()
     closeNotices()
+    downloads.closePanel()
   })
 
   // ─── 我的发布 (M3): logging in, the author key, what was handed in and its state ───
@@ -3310,7 +3504,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
       // Waited for: its 发布更新 opens on the lists as they are now.
       await onInstalled([done.type])
       if (dialog.open) renderBody()
-      const line = seen.here ? (done.turnedOff ? t`换成了「${done.label}」，旧的留了备份。新版能做的事变多了，先关着，看过再打开` : t`换成了「${done.label}」，旧的留了备份`) : t`装上了「${done.label}」，接上了「${record.itemId}」的发布记录`
+      const line = seen.here ? t`换成了「${done.label}」，旧的留了备份` : t`装上了「${done.label}」，接上了「${record.itemId}」的发布记录`
       toast([line, ...(done.problems ?? [])].join('\n'), 6000)
       publish?.open({ type: done.type, localId: done.localId, ...(done.type === 'card' ? { avatar: `/api/cards/${done.localId}/avatar` } : {}), fresh: { version: done.version } })
     })
@@ -3344,7 +3538,7 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
       const box = el('dialog', { class: 'dialog ask-replace ws-ask-update', 'aria-labelledby': 'ws-ask-update-title' })
       const added = more ? moreLines(more) : []
       const notes = !here ? [el('span', { text: t`装好以后，它的发布就是「${record.itemId}」的新版本，从 ${record.version} 往上加。` })]
-        : added.length ? [el('span', { text: t`设置和数据都留着，旧的那份留备份。新版能做的事多了下面几样，换上后先关着：` }), el('ul', { class: 'ask-replace-more' }, added.map(text => el('li', { text })))]
+        : added.length ? [el('span', { text: t`设置、权限和数据都留着，旧的那份留备份。新版能做的事多了这些：` }), el('ul', { class: 'ask-replace-more' }, added.map(text => el('li', { text })))]
           : [el('span', { text: zip ? t`对话都保留，压缩包里带的图片和设置会盖到这张卡上。旧的卡文件留备份。` : record.type === 'card' ? t`对话、配图与朗读设置、角色名册和人设图都保留，旧的卡文件留备份。` : t`旧的那份留备份。` })]
       box.append(
         el('h2', { id: 'ws-ask-update-title', text: here ? (here.label === name ? t`用新文件换掉「${here.label}」？` : t`用「${name}」换掉「${here.label}」？`) : t`本机没有「${record.name}」，把「${name}」装进来？` }),
@@ -3931,5 +4125,10 @@ export function initWorkshop({ api, el, toast, guard, onInstalled = () => {}, on
     badge.textContent = name
   }
 
-  return { open: guard(open), openLit: guard(openLit), openItem: guard(openItem), checkAtStart: () => checkAtStart().catch(() => {}), login: then => askLogin(then), installModFile }
+  return { open: guard(open), openLit: guard(openLit), openItem: guard(openItem), checkAtStart: () => checkAtStart().catch(() => {}), login: then => askLogin(then), installModFile, watchDownloads: () => downloads.watch(), openAssets: downloads.openAssets,
+    assetStarted: async ticket => {
+      downloads.started()
+      await downloads.watch()
+      return downloads.find(ticket)
+    } }
 }

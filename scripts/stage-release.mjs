@@ -24,10 +24,12 @@ import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildLauncher } from './build-launcher.mjs'
+import { writeHantGuide } from './i18n-zh-hant.mjs'
 import { publicFile } from './public-files.mjs'
-import { RUNTIME_MODULES } from './runtime-modules.mjs'
+import { RUNTIME_MODULES, runtimeFile } from './runtime-modules.mjs'
 import { featuresOf } from '../server/edition.mjs'
 import { packageFolder } from '../server/update/install.mjs'
+import { stageContent } from './patch-build.mjs'
 import { zipFolder } from '../server/update/zip.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -79,6 +81,9 @@ await cp(path.join(root, 'server'), path.join(out, 'server'), { recursive: true,
 await cp(path.join(root, 'web'), path.join(out, 'web'), { recursive: true, filter: publicFile })
 // The help docs: 直连对话's 应用帮助 reads them (server/help.mjs).
 await cp(path.join(root, 'docs', 'help'), path.join(out, 'docs', 'help'), { recursive: true })
+// 使用指南 (server/manual.mjs): not the pages the public tree has for GitHub, which are the help docs again.
+await cp(path.join(root, 'docs', 'guide'), path.join(out, 'docs', 'guide'), { recursive: true, filter: from => path.basename(from) !== 'reference' })
+await writeHantGuide(out, root)
 // The README's banner.
 await cp(path.join(root, 'docs', 'brand', 'banner.jpg'), path.join(out, 'docs', 'brand', 'banner.jpg'))
 // The README's pictures.
@@ -87,13 +92,14 @@ if (option('bundled')) await cp(path.resolve(option('bundled')), path.join(out, 
 else await cp(path.join(root, 'examples'), path.join(out, 'examples'), { recursive: true })
 for (const file of BIN) await cp(path.join(root, 'bin', file), path.join(out, 'bin', file))
 for (const name of RUNTIME_MODULES) {
-  await cp(path.join(root, 'node_modules', name), path.join(out, 'node_modules', name), { recursive: true })
+  await cp(path.join(root, 'node_modules', name), path.join(out, 'node_modules', name), { recursive: true, filter: runtimeFile })
 }
 await writeFile(
   path.join(out, 'package.json'),
   JSON.stringify({ name: release.appName.toLowerCase(), version: pkg.version, private: true, type: 'module', description: '用自己的模型 API 游玩 SillyTavern 角色卡' }, null, 2) + '\n',
 )
 await writeFile(path.join(out, 'edition.json'), JSON.stringify({ edition: 'release', ...(args.includes('--beta') ? { beta: true } : {}) }) + '\n')
+await stageContent(out, { version: pkg.version, platform: 'win32', arch: 'x64', beta: args.includes('--beta') })
 // The private repository keeps the release README apart from its own; the public tree has it as README.md.
 const releaseReadme = path.join(root, 'docs', 'README-release.md')
 await cp(existsSync(releaseReadme) ? releaseReadme : path.join(root, 'README.md'), path.join(out, 'README.md'))
@@ -105,7 +111,7 @@ for (const english of [path.join(root, 'docs', 'README-release.en.md'), path.joi
   }
 }
 // The user guide the README points to.
-for (const file of ['guide.md', 'guide.en.md']) {
+for (const file of ['guide.md', 'guide.en.md', 'how-it-works.md', 'how-it-works.en.md']) {
   if (existsSync(path.join(root, 'docs', file))) await cp(path.join(root, 'docs', file), path.join(out, 'docs', file))
 }
 await cp(path.join(root, 'CHANGELOG.md'), path.join(out, 'CHANGELOG.md'))

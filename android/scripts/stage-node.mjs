@@ -9,8 +9,10 @@ import { createHash } from 'node:crypto'
 import { readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { stageContent } from '../../scripts/patch-build.mjs'
+import { writeHantGuide } from '../../scripts/i18n-zh-hant.mjs'
 import { publicFile } from '../../scripts/public-files.mjs'
-import { RUNTIME_MODULES } from '../../scripts/runtime-modules.mjs'
+import { RUNTIME_MODULES, runtimeFile } from '../../scripts/runtime-modules.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const out = path.resolve(process.argv[2] ?? path.join(root, 'android', 'app', 'src', 'main', 'assets', 'nodejs-project'))
@@ -39,9 +41,12 @@ try {
 }
 await cp(path.join(root, 'web'), path.join(out, 'web'), { recursive: true, filter: publicFile })
 await cp(path.join(root, 'docs', 'help'), path.join(out, 'docs', 'help'), { recursive: true })
+// 使用指南 (server/manual.mjs), as stage-release.mjs has it.
+await cp(path.join(root, 'docs', 'guide'), path.join(out, 'docs', 'guide'), { recursive: true, filter: from => path.basename(from) !== 'reference' })
+await writeHantGuide(out, root)
 await cp(path.join(root, 'bin', 'android.mjs'), path.join(out, 'bin', 'android.mjs'))
 for (const name of MODULES) {
-  await cp(path.join(root, 'node_modules', name), path.join(out, 'node_modules', name), { recursive: true })
+  await cp(path.join(root, 'node_modules', name), path.join(out, 'node_modules', name), { recursive: true, filter: runtimeFile })
 }
 // A 内测包 (gradlew -PcicaBeta, -PcicaBundled=<dir>): apart from the released app, and with what it brings (server/bundled.mjs).
 if (process.env.CICA_BETA) await writeFile(path.join(out, 'edition.json'), JSON.stringify({ edition: 'android', beta: true }))
@@ -62,7 +67,14 @@ await writeFile(path.join(out, 'package.json'), JSON.stringify({ name: pkg.name,
 
 // The app re-extracts the assets only when this changes (NodeRuntime.extractIfChanged): everything the phone's
 // Node loads, so a release that only bumps the version (package.json) or a dependency reaches it too.
+const ios = process.env.CICA_STAGE_IOS === '1'
+const [major, minor, patch] = pkg.version.split(/[.-]/).map(Number)
+const config = await stageContent(out, {
+  platform: ios ? 'ios' : 'android', arch: 'arm64', version: pkg.version, beta: !!process.env.CICA_BETA,
+  nativeBuild: ios ? process.env.IOS_BUILD_NUMBER : String(major * 10000 + minor * 100 + patch),
+})
 const hash = createHash('sha256')
+if (config) hash.update(config)
 for (const dir of ['server', 'web', 'docs', 'bin', 'node_modules', ...(ttsStaged ? ['tts'] : []), ...(existsSync(path.join(out, 'models')) ? ['models'] : []), ...(process.env.CICA_BUNDLED ? ['bundled'] : [])]) {
   for (const file of readdirSync(path.join(out, dir), { recursive: true }).sort()) {
     const full = path.join(out, dir, String(file))

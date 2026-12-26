@@ -1,14 +1,17 @@
 // 怎么玩: a first walk round the venue's board (web/sim-board.js), a lit part at a time: what the player is here to do,
 // what each part is for, how hours, days and turns go, when an order takes effect and what the writing model does with
-// it. Shown once on a device, at a venue's first story or the first time its board is opened; skipped with one tap and
-// had again from the board's 怎么玩.
+// it. Shown once for each card (kept on the device), at a venue's first story or the first time its board is opened on the
+// first day; skipped with one tap and had again from the board's 怎么玩.
 import { hasEndings } from '/shared/sim/endings.js'
 import { t } from '/i18n.js'
 import { houseOn } from '/sim-house.js'
 
-const SEEN_KEY = 'cicatavern.simTour'
-export const tourSeen = () => { try { return localStorage.getItem(SEEN_KEY) === '1' } catch { return true } }
-const noteSeen = () => { try { localStorage.setItem(SEEN_KEY, '1') } catch {} }
+/** Where a card's walk is noted as had. A card imported anew is another card: its player may be new to it. */
+export const tourKey = card => 'cicatavern.simTour.' + card
+export const tourSeen = card => { try { return localStorage.getItem(tourKey(card)) === '1' } catch { return true } }
+const noteSeen = card => { try { localStorage.setItem(tourKey(card), '1') } catch {} }
+/** Closed with this, the walk was cut short by the page and not by the player: it is had again next time. */
+export const TOUR_LATER = 'later'
 
 /**
  * The steps for a venue, in its own words. Each: { title, text: [paragraphs], at (a selector in the board, '' for none),
@@ -33,11 +36,11 @@ export function tourSteps({ book, preview, moneyShown }) {
       ],
     },
     { title: t`日子`, at: '.sim-date', text: [t`左上角是第几天、今天的行情和要还的钱。点季节那个大字翻黄历，节日、考核、约好的人都写在上面。`] },
-    { title: t`${hour}：一天能做几件事`, at: '.sim-ap', text: [house ? t`一天有 ${preview.maxAp} 个，花在人和江湖上：陪人说话、谈心、练功、去打一张悬赏，或者亲自照看一批货。种什么、做什么、派谁去哪儿，都不花。` : t`一天有 ${preview.maxAp} 个。种东西、做东西、陪人说话、教人练功，各花 1 个；派人去哪儿干活、买卖东西不花。`, t`用完也不要紧，过了这一天又是满的。`] },
+    { title: t`${hour}：一天能做几件事`, at: '.sim-ap', text: [house ? t`一天有 ${preview.maxAp} 个，花在人和外头的事上：陪人说话、谈心、练功、去打一张悬赏，或亲自照看一批货。排班、生产和定菜单都不花。` : t`一天有 ${preview.maxAp} 个。种东西、做东西、陪人说话、教人练功，各花 1 个；派人去哪儿干活、买卖东西不花。`, t`用完也不要紧，过了这一天又是满的。`] },
     { title: t`木牌是店里的地方`, at: '.sim-sign', text: [house ? t`地和灶要定一张单子，派个人守着，TA 就照单子一直做下去；大堂这些地方要摆菜单，客人只点菜单上有的。` : t`点一块木牌，派谁去、种什么、做什么，都在里面。没人的地方不出活，也少进账。`] },
     book.scenes?.length > 1 ? { title: t`店里不止一处`, at: '.sim-scenes', text: [t`点这几块牌子，换到${book.scenes.slice(1).map(scene => scene.name).join(t`、`)}去看。锁着的写着要赎哪张地契、多少钱。`, t`黄的数字是那边有几处东西好了可收，红的是有几处闲着没活干；点一下牌子，底下会写是哪几处。「全收」这些按钮一下管所有地方。`] } : null,
     house ? { title: t`下一步`, at: '.sim-plate', text: [t`不知道干什么的时候看这儿：这一章还差什么，钱够了先买哪样，今天有什么事不能拖。`] } : null,
-    house ? { title: t`客人`, at: '.sim-take', text: [t`每天来的客人分几类：食客要菜，酒客要酒，江湖客要药和干粮。今天明天哪类多，点开一处地方就看得到，照着备货。`] } : null,
+    house ? { title: t`客人`, at: '.sim-take', text: [t`每天来的客人分几类，各自偏好不同货品。今天明天哪类客人多，点开对应场地就能看到，照着提前备货。`] } : null,
     { title: t`账册`, at: '.sim-tabs', tab: 'cast', text: [t`这一排是账册的几页：来客、伙计、招募、库房这些，各管一摊。带数字的，是那一页有事等你看。`] },
     { title: t`先安排，再发出去`, at: '.sim-ops-bar, .sim-foot', text: [t`在盘面上点的事，先记在「本轮已安排」里，这时候还没有真的发生，点 × 就能撤回。`, t`等你发出一句话，或者点「${close}」，才一起生效，写故事的模型照着写出来。`] },
     { title: t`一轮和一天`, at: '.sim-open', text: [t`在输入框里说话是一轮：还在同一天，用来和人聊天、办眼前的事，说几轮都行。`, t`点「${close}」也是一轮，但会结账、发工钱，然后到第二天。天数只在这时候往前走。`] },
@@ -59,10 +62,10 @@ export function tourSteps({ book, preview, moneyShown }) {
 
 /**
  * @param options - { el, steps (tourSteps), board() → the board's element, opens(tab): the board opened (at the ledger's
- *   page `tab`, if any) before a step that points at it, theme, look, done() }
+ *   page `tab`, if any) before a step that points at it, theme, look, done(), card: whose walk it is }
  * @returns the dialog, or null when one is open already
  */
-export function openSimTour({ el, steps, board, opens, theme = '', look = '', done = () => {} }) {
+export function openSimTour({ el, steps, board, opens, theme = '', look = '', card: whose = '', done = () => {} }) {
   if (document.querySelector('.sim-tour')) return null
   let at = 0
   const light = el('div', { class: 'sim-tour-light', 'aria-hidden': 'true' })
@@ -126,7 +129,7 @@ export function openSimTour({ el, steps, board, opens, theme = '', look = '', do
   dialog.addEventListener('close', () => {
     clearInterval(settle)
     removeEventListener('resize', place)
-    noteSeen()
+    if (dialog.returnValue !== TOUR_LATER) noteSeen(whose)
     dialog.remove()
     done()
   })
