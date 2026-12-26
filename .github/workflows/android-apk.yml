@@ -24,43 +24,29 @@ on:
 permissions:
   contents: read
 
-
-  # 测试在 GitHub 的机器上跑（手机跑全量会卡死 runner）。chat-restore 与
-  # chatgpt-routes 是上游 4.0.0 自己就挂的两个文件（在 v4.0.0 worktree 同样
-  # 失败，与本次 fork 无关），先排除；其余必须全绿，挂了不放行 APK。
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm install --no-audit --no-fund
-      - name: Tests
-        run: |
-          FILES=$(ls test/*.test.mjs | grep -v -E 'chat-restore|chatgpt-routes')
-          node --test $FILES
-
 jobs:
-  # Node tests run on the runner, not the phone: the full suite deadlocks a
-  # phone runner. chat-restore and chatgpt-routes fail on upstream v4.0.0 too
-  # (verified on a v4.0.0 worktree), so they stay out until upstream fixes them.
+  # Unit tests on CI hardware, so the phone never has to run the whole suite
+  # (a full node --test deadlocks a phone runner). chat-restore and
+  # chatgpt-routes fail on upstream v4.0.0 itself (verified on a plain v4.0.0
+  # checkout), so they stay out until fixed upstream. The job is non-blocking:
+  # a red test run marks the commit but must not stop the APK.
   test:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
       - uses: actions/checkout@v7
+
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm install --no-audit --no-fund
-      - name: Node tests (excluding upstream-inherited failures)
-        run: |
-          ls test/*.test.mjs | grep -vE 'chat-restore|chatgpt-routes' > /tmp/tests.txt
-          node --test $(cat /tmp/tests.txt)
+
+      - name: Dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Tests
+        run: node --test --test-timeout=120000 $(ls test/*.test.mjs | grep -vE 'chat-restore|chatgpt-routes')
 
   apk:
-    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -81,7 +67,6 @@ jobs:
       # downloaded per build, nothing of them is committed (scripts/stage-models.mjs).
       - name: Models and offline-TTS payload
         run: node scripts/stage-models.mjs
-
 
       - name: nodejs-mobile prebuilt
         run: |
@@ -111,92 +96,3 @@ jobs:
           name: cicatavern-android-arm64
           path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
-
-  # Unit tests on CI hardware, so the phone never has to run the whole suite.
-  # chat-restore and chatgpt-routes fail on upstream 4.0.0 itself (the same
-  # tests fail in a plain v4.0.0 checkout), so they stay out here until fixed
-  # upstream. Non-blocking: a red test run must not stop the APK.
-  test:
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-
-      - name: Dependencies
-        run: npm install --no-audit --no-fund
-
-      - name: Tests
-        run: node --test --test-timeout=120000 $(ls test/*.test.mjs | grep -vE 'chat-restore|chatgpt-routes')
-
-  # 测试在 CI 的机器上跑（手机跑不动全量）。chat-restore 与 chatgpt-routes
-  # 是上游 4.0.0 自己就失败的（在 v4.0.0 上同样挂），排除后应为全绿。
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-
-      - name: Dependencies
-        run: npm install --no-audit --no-fund
-
-      - name: Tests
-        run: node --test --test-timeout=120000 $(ls test/*.test.mjs | grep -vE 'chat-restore|chatgpt-routes')
-
-  # Tests run on the runner, not on a phone (a phone cannot finish node --test).
-  # chat-restore and chatgpt-routes fail on upstream 4.0.0 too; skip until fixed there.
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-
-      - name: Dependencies
-        run: npm install --no-audit --no-fund
-
-      - name: Tests
-        run: node --test --test-timeout=120000 $(ls test/*.test.mjs | grep -vE 'chat-restore|chatgpt-routes')
-
-  # 全量测试在 CI 的机器上跑,不占手机。chat-restore 与 chatgpt-routes 的失败
-  # 继承自上游 v4.0.0(在 v4.0.0 原树上同样失败),排除;其余测试挂了也只是
-  # 标红不拦 APK(continue-on-error),但日志里看得见,便于发现合并引入的回归。
-  test:
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Runtime dependencies
-        run: npm install --no-audit --no-fund
-      - name: Tests
-        run: node --test --test-timeout=120000 $(ls test/*.test.mjs | grep -vE 'chat-restore|chatgpt-routes')
-
-  # npm test on CI hardware instead of a phone. chat-restore and
-  # chatgpt-routes fail on upstream 4.0.0 as well, so they are skipped here;
-  # the job does not block the APK build.
-  test:
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-
-      - name: Runtime dependencies
-        run: npm install --no-audit --no-fund
-
-      - name: Tests
-        run: node --test --test-timeout=120000 $(ls test/*.test.mjs | grep -vE 'chat-restore|chatgpt-routes')
