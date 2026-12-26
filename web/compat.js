@@ -39,8 +39,10 @@ const LIBRARIES = [
   // imports its program from a CDN (`import 'https://…/index.js'`, 性斗学园) takes them as globals without naming them.
   { name: 'vue', script: true, tags: ['<script src="/frame-libs/vue.global.prod.js"></script>'] },
   { name: 'vue-router', script: true, tags: ['<script src="/frame-libs/vue-router.global.prod.js"></script>'] },
-  { name: 'zod', tags: ['<script src="/frame-libs/zod.js"></script>'] },
-  { name: 'yaml', tags: ['<script src="/frame-libs/yaml.js"></script>'] },
+  // zod and yaml go to every frame that runs a script (script: true): a bundled program reads `z` without a
+  // `z.name(` to test for, and `import 'https://…/index.js'` brings none of the words (墮天特区's MVU died on `z`).
+  { name: 'zod', script: true, tags: ['<script src="/frame-libs/zod.js"></script>'] },
+  { name: 'yaml', script: true, tags: ['<script src="/frame-libs/yaml.js"></script>'] },
   { name: 'fontawesome', cdn: true, tags: ['<link rel="stylesheet" href="https://testingcf.jsdelivr.net/npm/@fortawesome/fontawesome-free/css/all.min.css">'] },
   // A JIT script there is no file of to keep (cdn).
   { name: 'tailwind', cdn: true, tags: ['<script src="https://cdn.tailwindcss.com"></script>'] },

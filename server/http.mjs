@@ -17,7 +17,7 @@ import path from 'node:path'
 import YAML from 'yaml'
 import { fileURLToPath } from 'node:url'
 import { asNextVersion, backfillEntryPositions, cardSummary, keptScriptSwitch, cleanGroup, directCard, exportCard, greetingsOf, importOwnCard, normalizeCard, orderCards, organizeCard, parseCardFile, previousVersion, pictureOnly, rawOfPicture, rulebookOf, sillyTavernCard, simbookOf, unwrapWorkspace, writeCardPng, cardRaw, keepCardSource } from './cards.mjs'
-import { memoryWorldFile, memoryFileText } from './memory.mjs'
+import { appVersion, featuresOf } from './edition.mjs'
 import { chatRegexes, scriptsOf, notePluginWrite, onPluginWriters, useWorkshopPlugins, useWorkshopRegex, workshopWriter, chatSummary, chatView as viewOfChat, childrenOf, createChat, deleteMessage, selectNode, activePath, rebuildPrompt, restoreFolded, rollbackTo, hideRound, memoryView, saveMemory, editCompaction, dropCompaction, exportStory, importStory, importSillyTavern, exportSillyTavern, forkChat, mountChange, switchOpening, booksForCard, presetFor, playerOf, chatPicks, newChatPicks, switchPicks } from './chats.mjs'
 // Fetched by a phone without the access cookie (the icon is read before anyone logs in).
 // /script.js too: a card's frame (no cookie of its own) imports it, and it holds nothing of the player's.
