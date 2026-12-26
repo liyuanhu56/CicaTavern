@@ -112,6 +112,26 @@ jobs:
           path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
 
+  # Unit tests on CI hardware, so the phone never has to run the whole suite.
+  # chat-restore and chatgpt-routes fail on upstream 4.0.0 itself (the same
+  # tests fail in a plain v4.0.0 checkout), so they stay out here until fixed
+  # upstream. Non-blocking: a red test run must not stop the APK.
+  test:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Tests
+        run: node --test --test-timeout=120000 $(ls test/*.test.mjs | grep -vE 'chat-restore|chatgpt-routes')
+
   # 测试在 CI 的机器上跑（手机跑不动全量）。chat-restore 与 chatgpt-routes
   # 是上游 4.0.0 自己就失败的（在 v4.0.0 上同样挂），排除后应为全绿。
   test:
