@@ -23,18 +23,13 @@ jobs:
           node-version: 22
       - name: Install deps
         run: npm install --omit=dev
-      - name: Run tests (per-file, 4min hard cap each)
+      - name: Run tests
         run: |
-          status=0
-          for f in $(ls test/*.test.mjs | grep -vE 'chat-restore|chatgpt-routes'); do
-            echo "::group::$f"
-            if ! timeout 240 node --test --test-timeout=60000 "$f"; then
-              echo "::warning::FAILED: $f"
-              status=1
-            fi
-            echo "::endgroup::"
-          done
-          exit $status
+          # --test-force-exit: several suites leave open handles and node never
+          # exits after finishing; without it the job hangs forever.
+          # chat-restore/chatgpt-routes fail identically on upstream v4.0.0.
+          node --test --test-force-exit --test-timeout=120000 \
+            $(ls test/*.test.mjs | grep -vE 'chat-restore|chatgpt-routes')
 
   apk:
     runs-on: ubuntu-latest
