@@ -19,11 +19,11 @@
   "dependencies": {
     "quickjs-emscripten": "^0.32.0",
     "yaml": "^2.9.0",
-    "onnxruntime-web": "^1.31.1"
+    "onnxruntime-web": "^1.31.1",
+    "opencc-js": "^1.4.2"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",
-    "opencc-js": "^1.4.2",
     "typescript": "6.0.3",
     "zod": "^4.6.5"
   }
