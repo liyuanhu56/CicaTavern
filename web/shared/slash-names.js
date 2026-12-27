@@ -17,6 +17,8 @@ const SCRIPT_COMMANDS = [
   'pass', 'return', 'abort', 'break', 'pow', 'abs', 'sqrt', 'round', 'floor', 'ceil', 'sin', 'cos', 'log', 'rand',
   'len', 'length', 'trim', 'upper', 'lower', 'substr', 'replace', 'delay', 'wait',
   'setentryfield', 'getentryfield', 'findentry',
+  // SillyTavern's swipe jump; a card's opening switcher falls back to it (web/app.js).
+  'swipes-go',
   // The server's scripts have these (server/card-scripts.mjs).
   'inject', 'flushinject', 'flushinjects',
   // What /continue is in Chinese (app.js CONTINUE_COMMAND).

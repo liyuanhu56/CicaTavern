@@ -338,7 +338,7 @@ export function frameNeed(op, args) {
 // /addvar, /incvar, /flushvar…) needs 'vars', checked where it writes; reading a world book (/getentryfield, /findentry)
 // needs 'book' as a frame's reading one does; these three start a turn and are checked where
 // they send (app.js frameSend, frameMaySend); these four put text in the input box (app.js putDraft), as frameNeed's input.
-export const SLASH_NEEDS = Object.freeze({ sendas: 'messages', cut: 'messages', del: 'messages', hide: 'messages', unhide: 'messages', hideold: 'messages', gen: 'model', genraw: 'model', setentryfield: 'book', getentryfield: 'book', findentry: 'book' })
+export const SLASH_NEEDS = Object.freeze({ sendas: 'messages', cut: 'messages', 'swipes-go': 'messages', del: 'messages', hide: 'messages', unhide: 'messages', hideold: 'messages', gen: 'model', genraw: 'model', setentryfield: 'book', getentryfield: 'book', findentry: 'book' })
 export const SLASH_SENDS = Object.freeze(['trigger', 'regenerate', 'continue'])
 export const SLASH_INPUT = Object.freeze(['send', 'sys', 'narrator', 'setinput'])
 

@@ -7864,6 +7864,14 @@ async function runFrameSlash(command, context = {}) {
         }
         case 'getchatname':
           return ui.chat?.title ?? ''
+        // `/swipes-go 2` (SillyTavern's swipe jump): the 1-based opening the chat starts on, as a
+        // card's opener falls back to it when it cannot switch the swipe itself (绝区零 绳网 1.4).
+        case 'swipes-go': {
+          const ask = Math.floor(Number(String(text).trim() || '1'))
+          if (!(ask >= 1) || !ui.chat) return ''
+          await frameHandlers.opening(ask - 1, undefined, context)
+          return ''
+        }
         // The model, as Tavern Helper's generate / generateRaw: asked about per card, the answer back as the pipe.
         case 'gen':
         case 'genraw': {
