@@ -91,6 +91,18 @@ window.addCode = () => {
   out.after(code)
   return true
 }
+// A card's HUD mounted in the shadow root of an anchor in its markup (绝区零 绳网 1.4 does this): it must show in the
+// reply's frame, and a press there must reach the script's copy.
+window.addShadow = () => {
+  const face = parent.document.querySelector('[data-face]')
+  const sr = face.attachShadow({ mode: 'open' })
+  sr.innerHTML = '<style>:host{display:block}</style><button type="button" class="sh">影</button><span class="shout">0</span><script>window.shadowCode = 1<' + '/script>'
+  sr.querySelector('.sh').addEventListener('click', () => {
+    window.shadowClicks = (window.shadowClicks || 0) + 1
+    sr.querySelector('.shout').textContent = '影' + window.shadowClicks
+  })
+  return true
+}
 ${END}`
 const doc = body => `<!doctype html><html><head><meta charset="utf-8"></head><body>${body}</body></html>`
 // The test's: the player types a name and clicks.
@@ -155,6 +167,13 @@ test("a card's script binds its face in a reply through the copy in its window, 
     assert.equal(await view.evaluate("window.ask('m', 'window.erred')"), 1)
     assert.equal(await view.evaluate("window.ask('s', 'window.erred ?? 0')"), 0)
     assert.equal(await view.evaluate("window.ask('m', 'window.scriptRan ?? 0')"), 0)
+    // A shadow root the script puts on an anchor of its markup comes back to the reply's frame (without code), and a
+    // press inside it in the reply is done again on the script's copy.
+    await view.evaluate(`window.ask('s', 'window.addShadow()')`)
+    assert.equal(await askUntil('m', "(() => { const sr = document.querySelector('[data-face]').shadowRoot; return sr && JSON.stringify([sr.querySelector('.shout')?.textContent, sr.querySelectorAll('script').length]) })()"), JSON.stringify(['0', 0]))
+    await view.evaluate(`window.ask('m', "document.querySelector('[data-face]').shadowRoot.querySelector('.sh').click()")`)
+    assert.equal(await askUntil('m', "(() => { const t = document.querySelector('[data-face]').shadowRoot.querySelector('.shout').textContent; return t !== '0' && t })()"), '影1')
+    assert.equal(await view.evaluate("window.ask('s', 'window.shadowClicks')"), 1)
     assert.ok(!(await view.evaluate('window.views')).includes(true), 'the script\'s window stays put away')
   } finally {
     await view.close()

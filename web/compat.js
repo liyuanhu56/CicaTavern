@@ -684,6 +684,65 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
     const el = made.content.firstElementChild
     return el ? clean(el, false) : null
   }
+  // A copy's shadow trees (a card's HUD or status bar lives in one): the same markup, without code, and where each
+  // one sits (the light-DOM child path of its host). The reply's frame and the script's copy both carry them.
+  const SHADOW = 'shadow'
+  const shadowHtml = html => {
+    const box = document.createElement('div')
+    const made = document.createElement('template')
+    made.innerHTML = String(html ?? '')
+    box.append(...made.content.childNodes)
+    clean(box, false)
+    return box.innerHTML
+  }
+  const childPath = (root, el) => {
+    const path = []
+    let node = el
+    while (node && node !== root) {
+      const parent = node.parentElement
+      if (!parent) return null
+      path.unshift([...parent.children].indexOf(node))
+      node = parent
+    }
+    return node === root ? path : null
+  }
+  const shadowsOf = root => {
+    const out = []
+    for (const el of [root, ...root.querySelectorAll('*')]) {
+      if (!el.shadowRoot) continue
+      const path = childPath(root, el)
+      if (path) out.push({ path, html: shadowHtml(el.shadowRoot.innerHTML) })
+    }
+    return out
+  }
+  const atPath = (root, path) => {
+    if (!Array.isArray(path)) return null
+    let node = root
+    for (const step of path) {
+      if (!Number.isInteger(step)) return null
+      node = node?.children?.[step]
+      if (!node) return null
+    }
+    return node
+  }
+  const applyShadows = (root, list, observe = null) => {
+    for (const one of Array.isArray(list) ? list : []) {
+      if (!one || !Array.isArray(one.path)) continue
+      const el = atPath(root, one.path)
+      if (!el) continue
+      const html = shadowHtml(one.html)
+      let sr = el.shadowRoot
+      if (!sr) {
+        try {
+          sr = el.attachShadow({ mode: 'open' })
+        } catch {
+          continue
+        }
+      }
+      if (sr.innerHTML !== html) sr.innerHTML = html
+      observe?.(sr)
+    }
+  }
   const controls = root => [...root.querySelectorAll('input, select, textarea')]
   const formOf = root => controls(root).map(c => (c.type === 'checkbox' || c.type === 'radio' ? { c: c.checked } : c.tagName === 'SELECT' && c.multiple ? { s: [...c.options].map(o => o.selected) } : { v: String(c.value ?? '') }))
   const sameField = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
@@ -746,7 +805,7 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
         el.setAttribute(MARK, id)
         roots.set(id, el)
         // As it first was: what a script's window made later (or made again) starts from, as a reply drawn anew.
-        firsts.set(id, { id, html: htmlOf(el, false), form: formOf(el) })
+        firsts.set(id, { id, html: htmlOf(el, false), form: formOf(el), shadows: shadowsOf(el) })
         fresh.push(el)
       }
       const gone = [...roots].filter(([, el]) => !el.isConnected).map(([id]) => id)
@@ -777,8 +836,23 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
     // where the browser has no moveBefore) sends its pieces as they first were, to be shown as the copy has them.
     const pathOf = (root, el) => {
       const path = []
-      for (let node = el; node && node !== root; node = node.parentElement) path.unshift([...node.parentElement.children].indexOf(node))
-      return path
+      let node = el
+      while (node && node !== root) {
+        if (node.nodeType !== 1) return null
+        const parent = node.parentNode
+        if (!parent) return null
+        const index = [...parent.children].indexOf(node)
+        if (index < 0) return null
+        path.unshift(index)
+        if (parent.host) {
+          // A shadow tree: its children come after a step into the host's shadow root.
+          path.unshift(SHADOW)
+          node = parent.host
+        } else {
+          node = parent
+        }
+      }
+      return node === root ? path : null
     }
     // The field a label's click goes on to: that second click is the label's doing, done again there by its own click.
     let labelled = null
@@ -818,7 +892,10 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
         const forms = sentForms.get(id) ?? []
         forms.push({ seq, form })
         sentForms.set(id, forms.slice(-40))
-        post('mirrorEvent', { messageId: ctx.messageId, id, seq, type, path: pathOf(root, target), form, init: plainInit(event) })
+        // A click inside a shadow tree is retargeted to its host at this level: the path names the real target.
+        const deep = typeof event.composedPath === 'function' ? event.composedPath()[0] : event.target
+        const path = pathOf(root, deep instanceof Element ? deep : target) ?? pathOf(root, target)
+        post('mirrorEvent', { messageId: ctx.messageId, id, seq, type, path, form, init: plainInit(event) })
       }, true)
     }
     // The card's scripts' window started (opened after this reply was drawn, or made again): it has no copy yet.
@@ -860,9 +937,11 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
             root.replaceWith(made)
             roots.set(id, made)
             setForm(made, item.form)
+            applyShadows(made, item.shadows)
             continue
           }
           morph(root, from, name => name === MARK)
+          applyShadows(root, item.shadows)
           // Its fields as they were when sent what this answers (none sent yet: as they first were).
           const seen = Number.isInteger(item.seen) && item.seen > 0 ? (sentForms.get(id) ?? []).find(sent => sent.seq === item.seen)?.form ?? null : firsts.get(id)?.form ?? null
           setForm(root, item.form, null, seen)
@@ -933,7 +1012,7 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
       const root = rootOf(item)
       if (root) settle(root)
       // `seen`: the player's doing this answers (the frame keeps its fields as they were then): sent again after each.
-      const out = root ? { id: item.id, seen: item.seen, html: htmlOf(root, true), form: formOf(root) } : { id: item.id, seen: item.seen, gone: true }
+      const out = root ? { id: item.id, seen: item.seen, html: htmlOf(root, true), form: formOf(root), shadows: shadowsOf(root) } : { id: item.id, seen: item.seen, gone: true }
       const sign = JSON.stringify(out)
       if (sent.get(key) === sign) continue
       sent.set(key, sign)
@@ -947,13 +1026,49 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
     dirty.add(key)
     if (!flushTimer) flushTimer = setTimeout(flush, 30)
   }
+  // The mirror box a node belongs to, through any shadow roots (a copy's shadow tree has no closest to the box).
+  const boxOf = start => {
+    let node = start
+    for (let n = 0; n < 40 && node; n++) {
+      if (node.nodeType === 1) {
+        const box = node.closest?.(`[${BOX}]`)
+        if (box) return box
+      }
+      if (node.nodeType === 11 && node.host) {
+        node = node.host
+        continue
+      }
+      const parent = node.parentNode
+      if (!parent) break
+      node = parent.host ?? parent
+    }
+    return null
+  }
   const watch = new MutationObserver(records => {
     for (const record of records) {
-      const node = record.target.nodeType === 1 ? record.target : record.target.parentElement
-      const box = node?.closest?.(`[${BOX}]`)
+      const box = boxOf(record.target)
       if (box && kept.has(box.getAttribute(BOX))) touch(box.getAttribute(BOX))
     }
   })
+  // Shadow trees made after the copy was placed (the card's script attaches one to its anchor): their changes count.
+  const watchedShadows = new WeakSet()
+  const watchShadow = sr => {
+    if (!sr || watchedShadows.has(sr)) return
+    watchedShadows.add(sr)
+    try {
+      watch.observe(sr, { subtree: true, childList: true, attributes: true, characterData: true })
+    } catch {}
+  }
+  if (typeof Element.prototype.attachShadow === 'function') {
+    const attach = Element.prototype.attachShadow
+    Element.prototype.attachShadow = function (init) {
+      const sr = attach.call(this, init)
+      try {
+        if (boxOf(this)) watchShadow(sr)
+      } catch {}
+      return sr
+    }
+  }
   const withCustom = root => {
     for (const node of [root, ...root.querySelectorAll('[class]')]) for (const name of [...node.classList]) if (!name.startsWith('custom-')) node.classList.add(`custom-${name}`)
     return root
@@ -1011,9 +1126,10 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
         const made = document.importNode(withCustom(from), true)
         box.append(made)
         setForm(made, piece.form)
+        applyShadows(made, piece.shadows, watchShadow)
         register(made)
         kept.set(key, { frame: m.frame, id: String(piece.id), messageId: Number.isInteger(m.messageId) ? m.messageId : 0, box, root: made, first: String(piece.html ?? ''), seen: 0, form: Array.isArray(piece.form) ? piece.form : null })
-        sent.set(key, JSON.stringify({ id: String(piece.id), seen: 0, html: htmlOf(made, true), form: formOf(made) }))
+        sent.set(key, JSON.stringify({ id: String(piece.id), seen: 0, html: htmlOf(made, true), form: formOf(made), shadows: shadowsOf(made) }))
         watch.observe(box, { subtree: true, childList: true, attributes: true, characterData: true })
       }
       place()
@@ -1028,7 +1144,8 @@ export function frameMirror({ ctx, post, call, host, side, floorText }) {
       if (!root || !EVENTS.includes(m.type)) return
       let target = root
       for (const i of Array.isArray(m.path) ? m.path : []) {
-        target = Number.isInteger(i) ? target.children[i] : null
+        if (i === SHADOW) target = target?.shadowRoot ?? null
+        else target = Number.isInteger(i) ? target?.children?.[i] : null
         if (!target) return
       }
       if (Number.isInteger(m.seq) && m.seq > 0) item.seen = m.seq
