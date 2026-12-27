@@ -8645,6 +8645,14 @@ const frameApi = initFrameApi({
 const frameHandlers = {
   ...frameUi.handlers,
   ...slashCommands.handlers,
+  // Switching a chat nobody has played yet to another opening (compat.js setChatMessage swipe_id, a card's
+  // welcome page; /swipes-go reaches it through here). Also installed as the bridge handler below.
+  opening: async (index, text, context = {}) => {
+    if (!ui.chat || ui.generating) throw new Error(t`正在生成，稍后再试`)
+    const chatId = ui.chat.id
+    const view = await api(`/api/chats/${chatId}/opening`, { method: 'POST', body: typeof text === 'string' ? { text, by: writersBody(context) } : { index } })
+    if (stillOpen(chatId)) setChat(view)
+  },
   // A card frame's own event (compat.js eventEmit, a status bar's 重随): to the card's scripts on the server when
   // they listen for it. What they make of the latest floor's variables is saved, and the frames follow it.
   async scriptEvent({ type, args }, context = {}) {
